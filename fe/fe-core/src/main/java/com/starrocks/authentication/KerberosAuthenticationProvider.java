@@ -19,10 +19,6 @@ import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.mysql.MysqlCodec;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.UserIdentity;
-import org.ietf.jgss.GSSContext;
-import org.ietf.jgss.GSSException;
-import org.ietf.jgss.GSSManager;
-import org.ietf.jgss.GSSName;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -76,7 +72,7 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
      * otherwise the requested user matches the GSS source name exactly or up to the
      * realm separator.
      */
-    static boolean matchesRequestedUser(String requestedUser, String authString, String srcPrincipal) {
+    public static boolean matchesRequestedUser(String requestedUser, String authString, String srcPrincipal) {
         if (srcPrincipal == null) {
             return false;
         }
@@ -91,24 +87,21 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
         if (firstToken == null || firstToken.length == 0) {
             throw new AuthenticationException("empty kerberos token");
         }
-        GSSContext gss = null;
-        try {
-            gss = GSSManager.getInstance().createContext(KerberosLoginManager.acceptorCredential());
+        try (GssAcceptor gss = new GssAcceptor(KerberosLoginManager.acceptorCredential())) {
             byte[] token = firstToken;
             for (int round = 0; ; round++) {
                 if (round >= MAX_GSS_ROUNDS) {
                     throw new AuthenticationException(
                             "kerberos handshake did not complete in " + MAX_GSS_ROUNDS + " rounds");
                 }
-                byte[] output = gss.acceptSecContext(token, 0, token.length);
-                if (output != null && output.length > 0) {
+                GssAcceptor.GssAcceptResult result = gss.accept(token);
+                if (result.outputToken() != null && result.outputToken().length > 0) {
                     // tokens whose first byte collides with OK/ERR/AuthSwitch headers are 0x01-escaped
                     context.getMysqlChannel()
-                            .sendAndFlush(ByteBuffer.wrap(GssWireCodec.escapeServerToken(output)));
+                            .sendAndFlush(ByteBuffer.wrap(GssWireCodec.escapeServerToken(result.outputToken())));
                 }
-                if (gss.isEstablished()) {
-                    GSSName srcName = gss.getSrcName();
-                    return srcName == null ? null : srcName.toString();
+                if (result.established()) {
+                    return result.sourcePrincipal();
                 }
                 ByteBuffer next = context.getMysqlChannel().fetchOnePacket();
                 if (next == null) {
@@ -117,18 +110,8 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
                 }
                 token = MysqlCodec.readEofString(next);
             }
-        } catch (GSSException e) {
-            throw new AuthenticationException("kerberos handshake failed: " + e.getMessage());
         } catch (IOException e) {
             throw new AuthenticationException("kerberos handshake IO failed: " + e.getMessage());
-        } finally {
-            if (gss != null) {
-                try {
-                    gss.dispose();
-                } catch (GSSException ignored) {
-                    // context is per-connection; nothing to salvage
-                }
-            }
         }
     }
 }
