@@ -38,6 +38,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationHandler;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
@@ -108,7 +109,8 @@ public abstract class BaseAction implements IAction {
         } catch (Exception e) {
             LOG.warn("fail to process url: {}, exception: {}", request.getRequest().uri(), DebugUtil.getStackTrace(e));
             if (e instanceof AccessDeniedException) {
-                response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(), "Basic realm=\"\"");
+                response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                        KerberosHttpAuthenticator.challengeFor(request));
                 writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
             } else {
                 writeResponse(request, response, HttpResponseStatus.NOT_FOUND);
@@ -322,6 +324,25 @@ public abstract class BaseAction implements IAction {
                     authInfo.remoteIp, authInfo.password.getBytes(StandardCharsets.UTF_8));
         } catch (AuthenticationException e) {
             throw new AccessDeniedException("Access denied for " + authInfo.fullUserName + "@" + authInfo.remoteIp);
+        }
+    }
+
+    /** Authenticates the request by its Negotiate header; null when the request does not carry one. */
+    protected static KerberosHttpAuthenticator.Result authenticateNegotiate(BaseRequest request,
+            BaseResponse response) throws AccessDeniedException {
+        if (!KerberosHttpAuthenticator.isNegotiate(request)) {
+            return null;
+        }
+        KerberosHttpAuthenticator.Result result = KerberosHttpAuthenticator.authenticate(request);
+        putNegotiateReply(response, result);
+        return result;
+    }
+
+    /** The reply token of the handshake, for the mutual authentication of the client. */
+    protected static void putNegotiateReply(BaseResponse response, KerberosHttpAuthenticator.Result result) {
+        if (result.replyToken() != null && result.replyToken().length > 0) {
+            response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                    "Negotiate " + java.util.Base64.getEncoder().encodeToString(result.replyToken()));
         }
     }
 

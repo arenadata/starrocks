@@ -36,6 +36,7 @@ package com.starrocks.http.rest;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.DdlException;
 import com.starrocks.http.ActionController;
@@ -167,8 +168,9 @@ public class MetricsAction extends RestBaseAction {
         if (isCollectTableMetrics || isCollectMVMetrics || isCollectUserConnMetrics) {
             UserIdentity currentUser = null;
             try {
-                ActionAuthorizationInfo authInfo = getAuthorizationInfo(request);
-                currentUser = checkPassword(authInfo);
+                KerberosHttpAuthenticator.Result negotiated = KerberosHttpAuthenticator.isNegotiate(request)
+                        ? KerberosHttpAuthenticator.authenticate(request) : null;
+                currentUser = negotiated != null ? negotiated.user() : checkPassword(getAuthorizationInfo(request));
                 checkUserOwnsAdminRole(currentUser);
             } catch (AccessDeniedException e) {
                 // disable Table related metrics collection due to AccessDenied

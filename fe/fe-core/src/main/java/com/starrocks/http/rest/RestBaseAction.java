@@ -39,6 +39,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.common.Config;
@@ -114,7 +115,8 @@ public class RestBaseAction extends BaseAction {
             execute(request, response);
         } catch (AccessDeniedException accessDeniedException) {
             LOG.warn("failed to process url: {}", url, accessDeniedException);
-            response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(), "Basic realm=\"\"");
+            response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                    KerberosHttpAuthenticator.challengeFor(request));
             response.appendContent(new RestBaseResult(getErrorRespWhenUnauthorized(accessDeniedException)).toJson());
             writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
         } catch (DdlException e) {
@@ -152,9 +154,18 @@ public class RestBaseAction extends BaseAction {
 
     @Override
     public void execute(BaseRequest request, BaseResponse response) throws DdlException, AccessDeniedException {
-        ActionAuthorizationInfo authInfo = getAuthorizationInfo(request);
-        // check password
-        UserIdentity currentUser = checkPassword(authInfo);
+        ActionAuthorizationInfo authInfo = new ActionAuthorizationInfo();
+        UserIdentity currentUser;
+        KerberosHttpAuthenticator.Result negotiated = authenticateNegotiate(request, response);
+        if (negotiated != null) {
+            currentUser = negotiated.user();
+            authInfo.fullUserName = currentUser.getUser();
+            authInfo.remoteIp = request.getHostString();
+        } else {
+            authInfo = getAuthorizationInfo(request);
+            // check password
+            currentUser = checkPassword(authInfo);
+        }
 
         HttpConnectContext ctx = request.getConnectContext();
 

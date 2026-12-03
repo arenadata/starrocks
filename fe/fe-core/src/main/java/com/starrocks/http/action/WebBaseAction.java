@@ -35,6 +35,7 @@
 package com.starrocks.http.action;
 
 import com.google.common.base.Strings;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.common.AnalysisException;
@@ -173,10 +174,18 @@ public class WebBaseAction extends BaseAction {
         }
 
         // cookie is invalid.
-        ActionAuthorizationInfo authInfo;
+        ActionAuthorizationInfo authInfo = new ActionAuthorizationInfo();
         try {
-            authInfo = getAuthorizationInfo(request);
-            UserIdentity currentUser = checkPassword(authInfo);
+            KerberosHttpAuthenticator.Result negotiated = authenticateNegotiate(request, response);
+            UserIdentity currentUser;
+            if (negotiated != null) {
+                currentUser = negotiated.user();
+                authInfo.fullUserName = currentUser.getUser();
+                authInfo.remoteIp = request.getHostString();
+            } else {
+                authInfo = getAuthorizationInfo(request);
+                currentUser = checkPassword(authInfo);
+            }
             if (needAdmin()) {
                 try {
                     ConnectContext context = new ConnectContext();
@@ -268,7 +277,8 @@ public class WebBaseAction extends BaseAction {
     }
 
     protected void writeAuthResponse(BaseRequest request, BaseResponse response) {
-        response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(), "Basic realm=\"\"");
+        response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                KerberosHttpAuthenticator.challengeFor(request));
         writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
     }
 
