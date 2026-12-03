@@ -97,10 +97,10 @@ OPENSSL_SOURCE=openssl-OpenSSL_1_1_1m
 OPENSSL_MD5SUM="710c2368d28f1a25ab92e25b5b9b11ec"
 
 # thrift
-THRIFT_DOWNLOAD="http://archive.apache.org/dist/thrift/0.20.0/thrift-0.20.0.tar.gz"
-THRIFT_NAME=thrift-0.20.0.tar.gz
-THRIFT_SOURCE=thrift-0.20.0
-THRIFT_MD5SUM="aadebde599e1f5235acd3c730721b873"
+THRIFT_DOWNLOAD="https://archive.apache.org/dist/thrift/0.24.0/thrift-0.24.0.tar.gz"
+THRIFT_NAME=thrift-0.24.0.tar.gz
+THRIFT_SOURCE=thrift-0.24.0
+THRIFT_MD5SUM="232e035ff80c5fb4b7243f0be3a76b02"
 
 # protobuf
 PROTOBUF_DOWNLOAD="https://github.com/google/protobuf/archive/v3.14.0.tar.gz"
@@ -229,10 +229,10 @@ PULSAR_SOURCE=pulsar-client-cpp-3.3.0
 PULSAR_MD5SUM="348b7e5ec39e50547668520d13a417a1"
 
 # zstd
-ZSTD_DOWNLOAD="https://github.com/facebook/zstd/archive/v1.5.7.tar.gz"
-ZSTD_NAME=zstd-1.5.7.tar.gz
-ZSTD_SOURCE=zstd-1.5.7
-ZSTD_MD5SUM="619a019adbbc4536e7fb93cdbb01af3e"
+ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+ZSTD_NAME=zstd-1.6.0.tar.gz
+ZSTD_SOURCE=zstd-1.6.0
+ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
 BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.0.9.tar.gz"
@@ -470,10 +470,10 @@ LIBDIVIDE_NAME="libdivide-v5.2.0.tar.gz"
 LIBDIVIDE_SOURCE="libdivide-v5.2.0"
 LIBDIVIDE_MD5SUM="4ba77777192c295d6de2b86d88f3239a"
 
-HADOOPSRC_DOWNLOAD="https://github.com/arenadata/hadoop/archive/refs/tags/v3.4.3.2-4.4.0-1.tar.gz"
-HADOOPSRC_NAME="hadoop-3.4.3.2-4.4.0-1.tar.gz"
-HADOOPSRC_SOURCE="hadoop-3.4.3.2-4.4.0-1"
-HADOOPSRC_MD5SUM="5605fe91c7a16018e77ab5059b9db118"
+HADOOPSRC_DOWNLOAD="https://github.com/arenadata/hadoop/archive/refs/tags/v3.4.3.3-4.5.0-0.tar.gz"
+HADOOPSRC_NAME="hadoop-3.4.3.3-4.5.0-0.tar.gz"
+HADOOPSRC_SOURCE="hadoop-3.4.3.3-4.5.0-0"
+HADOOPSRC_MD5SUM="3575877728e09a74135c57a614660f46"
 
 # all thirdparties which need to be downloaded is set in array TP_ARCHIVES
 TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSON SIMDJSON SNAPPY GPERFTOOLS ZLIB LZ4 BZIP CURL \
