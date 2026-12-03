@@ -15,6 +15,7 @@
 package com.starrocks.http.rest.v2;
 
 import com.google.gson.reflect.TypeToken;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.http.ActionController;
 import com.starrocks.http.BaseRequest;
 import com.starrocks.http.BaseResponse;
@@ -70,13 +71,15 @@ public class QueryDetailActionV2 extends RestBaseAction {
             queryDetails = QueryDetailQueue.getQueryDetailsAfterTime(eventTime);
         }
 
-        if (isRequestAll) {
+        // A Negotiate token is only accepted by another FE when the FEs share the HTTP principal.
+        if (isRequestAll && KerberosHttpAuthenticator.isAuthorizationForwardable(request)) {
             // If the query profile is not found in the local fe's ProfileManager,
             // we will query other frontend nodes to get the query profile.
             String queryPath = QUERY_PLAN_URI + "?event_time=" + eventTimeStr;
             if (user != null && !user.isEmpty()) {
                 queryPath += "&user=" + user;
             }
+            queryPath = KerberosHttpAuthenticator.withDoAs(queryPath, request);
             List<String> dataList = fetchResultFromOtherFrontendNodes(queryPath, authorization, HttpMethod.GET, true);
             if (dataList != null) {
                 for (String data : dataList) {

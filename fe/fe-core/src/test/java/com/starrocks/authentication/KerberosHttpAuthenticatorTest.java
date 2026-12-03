@@ -32,6 +32,7 @@ import io.netty.handler.codec.http.HttpVersion;
 import mockit.Mock;
 import mockit.MockUp;
 import org.ietf.jgss.GSSCredential;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,14 +49,20 @@ public class KerberosHttpAuthenticatorTest {
 
     // read by the fakes below; static because a fake outlives the test instance that created it
     private static boolean spnegoEnabled;
+    private static boolean principalShared;
     private static String srcPrincipal;
     private static AuthenticationException tokenFailure;
+
+    private String savedProxyUsers;
 
     @BeforeEach
     public void setUp() throws Exception {
         spnegoEnabled = true;
+        principalShared = false;
         srcPrincipal = null;
         tokenFailure = null;
+        savedProxyUsers = Config.http_kerberos_proxyusers;
+        Config.http_kerberos_proxyusers = "";
 
         EditLog editLog = spy(new EditLog(null));
         doNothing().when(editLog).logEdit(anyShort(), any());
@@ -67,6 +74,11 @@ public class KerberosHttpAuthenticatorTest {
             @Mock
             public static boolean isHttpSpnegoEnabled() {
                 return spnegoEnabled;
+            }
+
+            @Mock
+            public static boolean isHttpPrincipalShared() {
+                return principalShared;
             }
 
             @Mock
@@ -90,6 +102,11 @@ public class KerberosHttpAuthenticatorTest {
                 return "127.0.0.1";
             }
         };
+    }
+
+    @AfterEach
+    public void tearDown() {
+        Config.http_kerberos_proxyusers = savedProxyUsers;
     }
 
     private static void createUser(String sql) throws Exception {
@@ -211,5 +228,76 @@ public class KerberosHttpAuthenticatorTest {
         Assertions.assertEquals("Negotiate, Basic realm=\"\"",
                 KerberosHttpAuthenticator.challengeFor(plainRequest("/")));
         Assertions.assertEquals("Basic realm=\"\"", KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN)));
+    }
+
+    @Test
+    public void testProxyEntryWithoutRealmMatchesUserPart() {
+        Config.http_kerberos_proxyusers = "knox";
+        Assertions.assertTrue(KerberosHttpAuthenticator.isProxy("knox/gw.example.com@EXAMPLE.COM"));
+        Assertions.assertFalse(KerberosHttpAuthenticator.isProxy("knox2/gw.example.com@EXAMPLE.COM"));
+        Assertions.assertFalse(KerberosHttpAuthenticator.isProxy("alice@EXAMPLE.COM"));
+    }
+
+    @Test
+    public void testProxyEntryWithRealmMatchesFullPrincipal() {
+        Config.http_kerberos_proxyusers = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertTrue(KerberosHttpAuthenticator.isProxy("knox/gw.example.com@EXAMPLE.COM"));
+        Assertions.assertFalse(KerberosHttpAuthenticator.isProxy("knox/other.example.com@EXAMPLE.COM"));
+    }
+
+    @Test
+    public void testDoAsByProxyResolvesTargetUser() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        createUser("create user alice identified with kerberos");
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertEquals("alice", authenticate("/system?doAs=alice").getUser());
+    }
+
+    @Test
+    public void testDoAsTargetMustBeKerberosUser() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        createUser("create user carol identified by 'pwd'");
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> authenticate("/system?doAs=carol"));
+        Assertions.assertTrue(e.getMessage().contains("carol"), e.getMessage());
+    }
+
+    @Test
+    public void testDoAsByNonProxyIsForbidden() throws Exception {
+        createUser("create user alice identified with kerberos");
+        createUser("create user bob identified with kerberos");
+        srcPrincipal = "alice@EXAMPLE.COM";
+        KerberosHttpAuthenticator.ProxyDeniedException e = Assertions.assertThrows(
+                KerberosHttpAuthenticator.ProxyDeniedException.class,
+                () -> authenticate("/system?doAs=bob"));
+        Assertions.assertTrue(e.getMessage().contains("alice@EXAMPLE.COM") && e.getMessage().contains("bob"),
+                e.getMessage());
+    }
+
+    @Test
+    public void testBlankDoAsIsIgnored() throws Exception {
+        createUser("create user alice identified with kerberos");
+        srcPrincipal = "alice@EXAMPLE.COM";
+        for (String uri : List.of("/system?doAs=", "/system?doAs=%20", "/system")) {
+            Assertions.assertEquals("alice", authenticate(uri).getUser(), uri);
+        }
+    }
+
+    @Test
+    public void testAuthorizationForwardable() {
+        Assertions.assertTrue(KerberosHttpAuthenticator.isAuthorizationForwardable(plainRequest("/")));
+        principalShared = false;
+        Assertions.assertFalse(KerberosHttpAuthenticator.isAuthorizationForwardable(negotiateRequest("/", TOKEN)));
+        principalShared = true;
+        Assertions.assertTrue(KerberosHttpAuthenticator.isAuthorizationForwardable(negotiateRequest("/", TOKEN)));
+    }
+
+    @Test
+    public void testWithDoAs() {
+        Assertions.assertEquals("/api/v2/profile?query_id=q&doAs=al+ice", KerberosHttpAuthenticator
+                .withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x?doAs=al%20ice", TOKEN)));
+        Assertions.assertEquals("/api/v2/profile?query_id=q", KerberosHttpAuthenticator
+                .withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x", TOKEN)));
     }
 }

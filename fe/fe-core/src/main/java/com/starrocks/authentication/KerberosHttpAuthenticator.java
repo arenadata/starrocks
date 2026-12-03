@@ -24,6 +24,8 @@ import com.starrocks.sql.ast.UserIdentity;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Map;
 
@@ -40,6 +42,13 @@ public final class KerberosHttpAuthenticator {
 
     /** Authenticated request: the user and the reply token for the WWW-Authenticate header. */
     public record Result(UserIdentity user, byte[] replyToken) {
+    }
+
+    /** The authenticated principal is not allowed to act for the user named by {@code doAs}. */
+    public static final class ProxyDeniedException extends AccessDeniedException {
+        public ProxyDeniedException(String message) {
+            super(message);
+        }
     }
 
     private KerberosHttpAuthenticator() {
@@ -59,7 +68,10 @@ public final class KerberosHttpAuthenticator {
         return offerNegotiate ? NEGOTIATE_CHALLENGE : BASIC_CHALLENGE;
     }
 
-    /** Authenticates the request by its Negotiate token; any failure is an {@link AccessDeniedException}. */
+    /**
+     * Authenticates the request by its Negotiate token; any failure is an {@link AccessDeniedException}.
+     * A request with {@code doAs} is answered as that user, once the principal is a listed proxy.
+     */
     public static Result authenticate(BaseRequest request) throws AccessDeniedException {
         byte[] token = negotiateToken(request);
         if (!KerberosLoginManager.isHttpSpnegoEnabled()) {
@@ -79,6 +91,17 @@ public final class KerberosHttpAuthenticator {
         }
 
         String userName = shortName(sourcePrincipal);
+        String doAs = Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
+        if (!doAs.isEmpty()) {
+            if (!isProxy(sourcePrincipal)) {
+                LOG.warn("principal {} is not allowed to act for user {}, remote ip {}",
+                        sourcePrincipal, doAs, request.getHostString());
+                throw new ProxyDeniedException(
+                        sourcePrincipal + " is not allowed to act for other users (doAs=" + doAs + ")");
+            }
+            userName = doAs;
+        }
+
         Map.Entry<UserIdentity, UserAuthenticationInfo> account = resolveAccount(userName, request);
         if (account == null) {
             LOG.warn("no StarRocks user identified with kerberos for principal {}, user name '{}', remote ip {}",
@@ -86,11 +109,42 @@ public final class KerberosHttpAuthenticator {
             throw new AccessDeniedException(
                     "no StarRocks user '" + userName + "' identified with kerberos for principal " + sourcePrincipal);
         }
-        if (!KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
+        // A proxied request names its user by doAs, so its account is not matched against the principal.
+        if (doAs.isEmpty() && !KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
                 account.getValue().getAuthString(), sourcePrincipal)) {
             throw new AccessDeniedException("principal " + sourcePrincipal + " does not match user " + userName);
         }
         return new Result(account.getKey(), accepted.outputToken());
+    }
+
+    /**
+     * True when the principal is listed in {@code http_kerberos_proxyusers}: an entry with a realm is
+     * compared with the whole principal, one without with its first component only.
+     */
+    public static boolean isProxy(String sourcePrincipal) {
+        int serviceSeparator = sourcePrincipal.indexOf('/');
+        String firstComponent = shortName(serviceSeparator < 0 ? sourcePrincipal
+                : sourcePrincipal.substring(0, serviceSeparator));
+        for (String entry : KerberosLoginManager.httpProxyUsers()) {
+            if (entry.contains("@") ? entry.equals(sourcePrincipal) : entry.equals(firstComponent)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when the Authorization header of the request may be sent to another FE: a Negotiate token
+     * is accepted there only when all FEs share the HTTP principal.
+     */
+    public static boolean isAuthorizationForwardable(BaseRequest request) {
+        return !isNegotiate(request) || KerberosLoginManager.isHttpPrincipalShared();
+    }
+
+    /** The path of a request forwarded to another FE: it keeps the {@code doAs} of the original one. */
+    public static String withDoAs(String queryPath, BaseRequest request) {
+        String doAs = Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
+        return doAs.isEmpty() ? queryPath : queryPath + "&doAs=" + URLEncoder.encode(doAs, StandardCharsets.UTF_8);
     }
 
     /** The decoded token of a Negotiate header. */

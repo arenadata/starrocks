@@ -126,6 +126,7 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         // pages need an admin, and a granted role is only active on login when it is a default role
         executeAsRoot("create user alice identified with kerberos default role cluster_admin");
         executeAsRoot("create user bob identified with kerberos");
+        Config.http_kerberos_proxyusers = "knox";
     }
 
     @Override
@@ -172,6 +173,10 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
 
     private KerberosTestClient client(String principal) throws Exception {
         return new KerberosTestClient(principal, REALM, keytabFile, HTTP_SPN, KerberosTestClient.SPNEGO_OID, true);
+    }
+
+    private String knoxToken() throws Exception {
+        return "Negotiate " + client("knox/localhost").firstTokenBase64();
     }
 
     @Test
@@ -258,5 +263,45 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         } finally {
             KerberosLoginManager.loginIfConfigured();
         }
+    }
+
+    @Test
+    public void testKnoxDoAsLogsInAsTargetUser() throws Exception {
+        HttpResult page = get("/?doAs=alice", knoxToken(), null);
+        Assertions.assertEquals(200, page.code(), page.body());
+        Assertions.assertTrue(String.join(",", page.headers().values("Set-Cookie")).contains("STARROCKS_SESSION_ID="));
+
+        HttpResult sql = postSql(SQL_API + "?doAs=alice", knoxToken(), null);
+        Assertions.assertEquals(200, sql.code(), sql.body());
+        Assertions.assertTrue(sql.body().contains("alice"), sql.body());
+    }
+
+    @Test
+    public void testDoAsWithoutProxyIs403() throws Exception {
+        Config.http_kerberos_proxyusers = "";
+        HttpResult page = get("/?doAs=alice", knoxToken(), null);
+        Assertions.assertEquals(403, page.code(), page.body());
+        Assertions.assertTrue(page.body().contains("knox/localhost@EXAMPLE.COM") && page.body().contains("alice"),
+                page.body());
+
+        HttpResult sql = postSql(SQL_API + "?doAs=alice", knoxToken(), null);
+        Assertions.assertEquals(403, sql.code(), sql.body());
+        Assertions.assertTrue(sql.body().contains("knox/localhost@EXAMPLE.COM"), sql.body());
+    }
+
+    @Test
+    public void testDoAsIgnoredForBasic() throws Exception {
+        HttpResult sql = postSql(SQL_API + "?doAs=alice", rootAuth, null);
+        Assertions.assertTrue(sql.body().contains("root"), sql.body());
+    }
+
+    @Test
+    public void testDoAsIgnoredWithCookie() throws Exception {
+        HttpResult login = get("/", "Negotiate " + client("alice").firstTokenBase64(), null);
+        String cookie = login.headers().values("Set-Cookie").get(0).split(";", 2)[0];
+
+        HttpResult sql = postSql(SQL_API + "?doAs=bob", rootAuth, null);
+        Assertions.assertTrue(sql.body().contains("root"), sql.body());
+        Assertions.assertEquals(200, get("/?doAs=bob", null, cookie).code());
     }
 }

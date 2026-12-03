@@ -213,6 +213,10 @@ public class WebBaseAction extends BaseAction {
             ctx.setThreadLocalInfo();
 
             return true;
+        } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
+            response.appendContent(e.getMessage());
+            writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
+            return false;
         } catch (AccessDeniedException e) {
             response.appendContent("Authentication Failed. <br/> " + e.getMessage());
             writeAuthResponse(request, response);

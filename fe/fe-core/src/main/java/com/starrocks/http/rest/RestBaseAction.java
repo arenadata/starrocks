@@ -113,6 +113,10 @@ public class RestBaseAction extends BaseAction {
         try {
             url = WebUtils.sanitizeHttpReqUri(request.getRequest().uri());
             execute(request, response);
+        } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
+            LOG.warn("failed to process url: {}", url, e);
+            response.appendContent(new RestBaseResult(e.getMessage()).toJson());
+            writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
         } catch (AccessDeniedException accessDeniedException) {
             LOG.warn("failed to process url: {}", url, accessDeniedException);
             response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
