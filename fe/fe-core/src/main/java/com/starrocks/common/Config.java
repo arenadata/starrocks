@@ -3937,6 +3937,31 @@ public class Config extends ConfigBase {
     public static String kerberos_keytab = "";
 
     /**
+     * Kerberos principal the FE HTTP server accepts SPNEGO tokens for, e.g. HTTP/_HOST@EXAMPLE.COM.
+     * Browsers request tickets for HTTP/<host>, so this normally differs from kerberos_principal.
+     * `_HOST` is replaced with the canonical hostname of the local node.
+     * Must be set together with `http_kerberos_keytab`; while both are empty the HTTP server
+     * answers 401 with Basic only.
+     */
+    @ConfField(mutable = false)
+    public static String http_kerberos_principal = "";
+
+    /**
+     * Absolute path of the keytab holding the credentials of `http_kerberos_principal`.
+     * May be the same file as `kerberos_keytab`.
+     */
+    @ConfField(mutable = false)
+    public static String http_kerberos_keytab = "";
+
+    /**
+     * Kerberos principals allowed to act on behalf of other users over HTTP through the `doAs`
+     * query parameter, comma-separated. An entry without a realm equals the user part of the
+     * principal; an entry with a realm must equal the full principal.
+     */
+    @ConfField(mutable = true)
+    public static String http_kerberos_proxyusers = "";
+
+    /**
      * Interval between TGT expiration checks of the keytab login. Hadoop performs the actual
      * relogin only when the ticket is close to expiry.
      */
