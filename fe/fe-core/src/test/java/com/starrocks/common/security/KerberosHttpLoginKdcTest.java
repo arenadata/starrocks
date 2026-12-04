@@ -15,6 +15,8 @@
 package com.starrocks.common.security;
 
 import com.starrocks.authentication.AuthenticationException;
+import com.starrocks.authentication.GssAcceptor;
+import com.starrocks.authentication.KerberosTestClient;
 import com.starrocks.common.Config;
 import com.starrocks.common.InvalidConfException;
 import org.apache.hadoop.minikdc.MiniKdc;
@@ -32,8 +34,11 @@ import java.io.File;
 import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 public class KerberosHttpLoginKdcTest {
@@ -58,8 +63,10 @@ public class KerberosHttpLoginKdcTest {
         kdc.start();
 
         keytabFile = new File(workDir, "http.keytab");
-        kdc.createPrincipal(keytabFile, "HTTP/localhost", "HTTP/" + canonicalHost(),
-                "starrocks/localhost", "alice");
+        // the canonical host can be localhost itself, and the KDC refuses a principal listed twice
+        Set<String> principals = new LinkedHashSet<>(
+                Arrays.asList("HTTP/localhost", "HTTP/" + canonicalHost(), "starrocks/localhost", "alice"));
+        kdc.createPrincipal(keytabFile, principals.toArray(new String[0]));
 
         savedPrincipal = Config.kerberos_principal;
         savedKeytab = Config.kerberos_keytab;
@@ -178,5 +185,26 @@ public class KerberosHttpLoginKdcTest {
         KerberosLoginManager.resetForTest();
         Assertions.assertFalse(KerberosLoginManager.isHttpSpnegoEnabled());
         Assertions.assertThrows(AuthenticationException.class, KerberosLoginManager::httpAcceptorCredential);
+    }
+
+    /** Runs last: it replaces the keytab. */
+    @Test
+    @Order(8)
+    public void testFailedKeytabRefreshKeepsCurrentLoginUsable() throws Exception {
+        configureHttpLogin(HTTP_PRINCIPAL);
+        KerberosLoginManager.loginIfConfigured();
+        GSSCredential kept = KerberosLoginManager.httpAcceptorCredential();
+
+        // a redeploy that dropped the HTTP principal: the refresh fails and the login is kept
+        kdc.createPrincipal(keytabFile, "bob");
+        KerberosLoginManager.reloginHttpIfKeytabChanged();
+        Assertions.assertSame(kept, KerberosLoginManager.httpAcceptorCredential());
+
+        // the kept login still holds the service key: a ticket issued afterwards is accepted
+        KerberosTestClient bob = new KerberosTestClient("bob", "EXAMPLE.COM", keytabFile, HTTP_PRINCIPAL,
+                KerberosTestClient.KRB5_OID, false);
+        try (GssAcceptor acceptor = new GssAcceptor(kept)) {
+            Assertions.assertEquals("bob@EXAMPLE.COM", acceptor.accept(bob.firstToken()).sourcePrincipal());
+        }
     }
 }

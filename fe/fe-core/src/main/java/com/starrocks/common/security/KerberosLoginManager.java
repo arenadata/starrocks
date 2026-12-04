@@ -19,7 +19,6 @@ import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.common.Config;
 import com.starrocks.common.InvalidConfException;
 import com.starrocks.common.util.Daemon;
-import com.sun.security.auth.module.Krb5LoginModule;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.SecurityUtil;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -35,13 +34,14 @@ import java.lang.reflect.UndeclaredThrowableException;
 import java.net.InetAddress;
 import java.security.PrivilegedActionException;
 import java.security.PrivilegedExceptionAction;
-import java.util.HashMap;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import javax.security.auth.Subject;
+import javax.security.auth.kerberos.KerberosKey;
 import javax.security.auth.kerberos.KerberosPrincipal;
 import javax.security.auth.kerberos.KeyTab;
-import javax.security.auth.login.LoginException;
 
 /**
  * Logs the FE process in to Kerberos from a keytab and keeps the ticket fresh, so that every
@@ -197,10 +197,7 @@ public class KerberosLoginManager {
             loggedIn = false;
             httpAcceptorCredential = null;
             httpLoggedIn = false;
-            if (httpLogin != null) {
-                httpLogin.logout();
-                httpLogin = null;
-            }
+            httpLogin = null;
             if (reloginDaemon != null) {
                 reloginDaemon.setStop();
                 reloginDaemon = null;
@@ -284,59 +281,43 @@ public class KerberosLoginManager {
             GSSCredential credential = fresh.newAcceptorCredential();
             httpLogin = fresh;
             httpAcceptorCredential = credential;
-            current.logout();
             LOG.info("HTTP Kerberos login refreshed from the changed keytab: {}", current.keytabPath);
         } catch (InvalidConfException | AuthenticationException e) {
             LOG.warn("failed to refresh the HTTP Kerberos login from the changed keytab, keeping the current one", e);
         }
     }
 
-    /** Acceptor-only login from the HTTP keytab, holding the keys of the SPNEGO service principal. */
+    /**
+     * Acceptor-only login from the HTTP keytab, holding the service keys as they were read. The
+     * subject carries the keys themselves: a subject holding the keytab would make the acceptor read
+     * the file on every handshake, and a redeploy that broke the file would stop the logins.
+     */
     private static final class HttpLogin {
-        private final Subject subject = new Subject();
-        private final Krb5LoginModule module = new Krb5LoginModule();
+        private final Subject subject;
         private final String principal;
         private final String keytabPath;
         private final long keytabLength;
         private final long keytabModified;
 
-        private HttpLogin(String principal, String keytabPath) {
+        private HttpLogin(String principal, String keytabPath, Subject subject) {
             this.principal = principal;
             this.keytabPath = keytabPath;
+            this.subject = subject;
             File keytab = new File(keytabPath);
             this.keytabLength = keytab.length();
             this.keytabModified = keytab.lastModified();
         }
 
         static HttpLogin perform(String principal, String keytabPath) throws InvalidConfException {
-            // An acceptor-only login does not fail when the principal is missing from the keytab:
-            // the JDK reads the keys lazily. Check the keytab here so a wrong principal stops the FE.
             KerberosPrincipal kerberosPrincipal = new KerberosPrincipal(principal);
-            if (KeyTab.getInstance(kerberosPrincipal, new File(keytabPath)).getKeys(kerberosPrincipal).length == 0) {
+            KerberosKey[] keys = KeyTab.getInstance(kerberosPrincipal, new File(keytabPath)).getKeys(kerberosPrincipal);
+            if (keys.length == 0) {
                 throw new InvalidConfException(
                         "http_kerberos_principal not found in http_kerberos_keytab: " + principal);
             }
-
-            HttpLogin login = new HttpLogin(principal, keytabPath);
-            Map<String, Object> options = new HashMap<>();
-            options.put("useKeyTab", "true");
-            options.put("keyTab", keytabPath);
-            options.put("principal", principal);
-            options.put("doNotPrompt", "true");
-            options.put("isInitiator", "false");
-            options.put("storeKey", "true");
-            options.put("refreshKrb5Config", "true");
-            login.module.initialize(login.subject, null, null, options);
-            try {
-                if (!login.module.login() || !login.module.commit()) {
-                    login.logout();
-                    throw new LoginException("login or commit returned false");
-                }
-            } catch (LoginException e) {
-                throw new InvalidConfException(
-                        "http_kerberos_keytab login failed for " + principal + ": " + e.getMessage());
-            }
-            return login;
+            Set<Object> credentials = new HashSet<>(Arrays.asList(keys));
+            return new HttpLogin(principal, keytabPath,
+                    new Subject(false, Set.of(kerberosPrincipal), Set.of(), credentials));
         }
 
         GSSCredential newAcceptorCredential() throws AuthenticationException {
@@ -356,14 +337,6 @@ public class KerberosLoginManager {
         boolean keytabUnchanged() {
             File keytab = new File(keytabPath);
             return keytab.length() == keytabLength && keytab.lastModified() == keytabModified;
-        }
-
-        void logout() {
-            try {
-                module.logout();
-            } catch (LoginException e) {
-                LOG.warn("failed to log out the previous HTTP Kerberos login", e);
-            }
         }
     }
 
