@@ -72,7 +72,15 @@ public class QueryDetailActionV2 extends RestBaseAction {
         }
 
         // A Negotiate token is only accepted by another FE when the FEs share the HTTP principal.
-        if (isRequestAll && KerberosHttpAuthenticator.isAuthorizationForwardable(request)) {
+        if (isRequestAll && !KerberosHttpAuthenticator.isAuthorizationForwardable(request)) {
+            // A list of this FE alone would pass for the list of the whole cluster.
+            sendErrorResponse(response, "Cannot collect query details from the other frontends: forwarding a" +
+                    " kerberos ticket to them needs http_kerberos_principal to be the same on every FE," +
+                    " without _HOST.", HttpResponseStatus.FORBIDDEN, request);
+            return;
+        }
+
+        if (isRequestAll) {
             // If the query profile is not found in the local fe's ProfileManager,
             // we will query other frontend nodes to get the query profile.
             String queryPath = QUERY_PLAN_URI + "?event_time=" + eventTimeStr;

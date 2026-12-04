@@ -66,7 +66,8 @@ public class ProfileActionV2 extends RestBaseAction {
         }
 
         // A Negotiate token is only accepted by another FE when the FEs share the HTTP principal.
-        if (isRequestAll && KerberosHttpAuthenticator.isAuthorizationForwardable(request)) {
+        boolean forwardable = KerberosHttpAuthenticator.isAuthorizationForwardable(request);
+        if (isRequestAll && forwardable) {
             // If the query profile is not found in the local fe's ProfileManager,
             // we will query other frontend nodes to get the query profile.
             String queryPath = KerberosHttpAuthenticator.withDoAs(String.format(QUERY_PLAN_URI, queryId), request);
@@ -87,10 +88,13 @@ public class ProfileActionV2 extends RestBaseAction {
             }
         }
 
-        sendErrorResponse(response,
-                String.format("Query id %s not found.", queryId),
-                HttpResponseStatus.NOT_FOUND,
-                request);
+        // Not asking the other FEs is said plainly: one of them may hold the profile.
+        String message = String.format("Query id %s not found.", queryId);
+        if (isRequestAll && !forwardable) {
+            message += " The other frontends were not queried: forwarding a kerberos ticket to them needs" +
+                    " http_kerberos_principal to be the same on every FE, without _HOST.";
+        }
+        sendErrorResponse(response, message, HttpResponseStatus.NOT_FOUND, request);
 
     }
 }
