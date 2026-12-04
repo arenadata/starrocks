@@ -96,10 +96,17 @@ public class GssAcceptorTest {
         return new KerberosTestClient("alice", REALM, keytabFile, HTTP_SPN, mech, mutual);
     }
 
+    /** Feeds one token to a fresh acceptor context and disposes it afterwards. */
+    private static GssAcceptor.GssAcceptResult acceptOnce(byte[] token) throws Exception {
+        try (GssAcceptor gss = new GssAcceptor(acceptor)) {
+            return gss.accept(token);
+        }
+    }
+
     @Test
     public void testAcceptsSpnegoWrappedToken() throws Exception {
         KerberosTestClient alice = aliceToHttp(KerberosTestClient.SPNEGO_OID, true);
-        GssAcceptor.GssAcceptResult result = GssAcceptor.acceptSingle(alice.firstToken(), acceptor);
+        GssAcceptor.GssAcceptResult result = acceptOnce(alice.firstToken());
         Assertions.assertEquals("alice@EXAMPLE.COM", result.sourcePrincipal());
         Assertions.assertNotNull(result.outputToken());
         Assertions.assertTrue(alice.finish(result.outputToken()));
@@ -108,7 +115,7 @@ public class GssAcceptorTest {
     @Test
     public void testAcceptsRawKerberosToken() throws Exception {
         KerberosTestClient alice = aliceToHttp(KerberosTestClient.KRB5_OID, true);
-        GssAcceptor.GssAcceptResult result = GssAcceptor.acceptSingle(alice.firstToken(), acceptor);
+        GssAcceptor.GssAcceptResult result = acceptOnce(alice.firstToken());
         Assertions.assertEquals("alice@EXAMPLE.COM", result.sourcePrincipal());
         Assertions.assertTrue(alice.finish(result.outputToken()));
     }
@@ -117,26 +124,24 @@ public class GssAcceptorTest {
     public void testRejectsTokenForAnotherService() throws Exception {
         KerberosTestClient alice = new KerberosTestClient("alice", REALM, keytabFile,
                 "starrocks/localhost@EXAMPLE.COM", KerberosTestClient.KRB5_OID, false);
-        Assertions.assertThrows(AuthenticationException.class,
-                () -> GssAcceptor.acceptSingle(alice.firstToken(), acceptor));
+        Assertions.assertThrows(AuthenticationException.class, () -> acceptOnce(alice.firstToken()));
     }
 
     @Test
     public void testRejectsGarbage() {
-        Assertions.assertThrows(AuthenticationException.class,
-                () -> GssAcceptor.acceptSingle(new byte[32], acceptor));
+        Assertions.assertThrows(AuthenticationException.class, () -> acceptOnce(new byte[32]));
     }
 
     @Test
     public void testRejectsReplay() throws Exception {
         KerberosTestClient alice = aliceToHttp(KerberosTestClient.KRB5_OID, false);
         byte[] token = alice.firstToken();
-        GssAcceptor.acceptSingle(token, acceptor);
-        Assertions.assertThrows(AuthenticationException.class, () -> GssAcceptor.acceptSingle(token, acceptor));
+        acceptOnce(token);
+        Assertions.assertThrows(AuthenticationException.class, () -> acceptOnce(token));
     }
 
     @Test
-    public void testRefusesContextNotEstablishedInOneRound() throws Exception {
+    public void testReportsHandshakeThatNeedsAnotherRound() throws Exception {
         GSSContext gss = mock(GSSContext.class);
         when(gss.acceptSecContext(any(byte[].class), anyInt(), anyInt())).thenReturn(new byte[] {1});
         when(gss.isEstablished()).thenReturn(false);
@@ -148,8 +153,9 @@ public class GssAcceptorTest {
                 return fakeManager;
             }
         };
-        AuthenticationException e = Assertions.assertThrows(AuthenticationException.class,
-                () -> GssAcceptor.acceptSingle(new byte[] {1}, acceptor));
-        Assertions.assertTrue(e.getMessage().contains("one round"), e.getMessage());
+        GssAcceptor.GssAcceptResult result = acceptOnce(new byte[] {1});
+        Assertions.assertFalse(result.established());
+        Assertions.assertNull(result.sourcePrincipal());
+        Assertions.assertArrayEquals(new byte[] {1}, result.outputToken());
     }
 }

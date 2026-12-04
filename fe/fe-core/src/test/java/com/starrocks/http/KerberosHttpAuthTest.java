@@ -14,6 +14,7 @@
 
 package com.starrocks.http;
 
+import com.starrocks.authentication.FileGroupProvider;
 import com.starrocks.authentication.KerberosTestClient;
 import com.starrocks.common.Config;
 import com.starrocks.common.security.KerberosLoginManager;
@@ -27,6 +28,8 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
+import mockit.Mock;
+import mockit.MockUp;
 import okhttp3.Headers;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -39,11 +42,19 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +68,11 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     private static final String REALM = "EXAMPLE.COM";
     private static final String HTTP_SPN = "HTTP/localhost@EXAMPLE.COM";
     private static final String SQL_API = "/api/v1/catalogs/default_catalog/sql";
+    private static final String STREAM_LOAD_API = "/api/" + DB_NAME + "/" + TABLE_NAME + "/_stream_load";
+
+    // one header field per scheme: clients read the scheme as the first word of a field
+    private static final List<String> NEGOTIATE_CHALLENGE = List.of("Negotiate", "Basic realm=\"\"");
+    private static final List<String> BASIC_CHALLENGE = List.of("Basic realm=\"\"");
 
     private static MiniKdc kdc;
     private static File keytabFile;
@@ -121,6 +137,10 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
                 globalStateMgr.getEditLog();
                 minTimes = 0;
                 result = editLog;
+                // the metric journal_max_journal_id is read on every scrape, and the fixture has no journal
+                globalStateMgr.getMaxJournalId();
+                minTimes = 0;
+                result = 0L;
             }
         };
         // pages need an admin, and a granted role is only active on login when it is a default role
@@ -149,9 +169,19 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     private HttpResult postSql(String pathAndQuery, String authorization, String cookie) throws IOException {
+        return postSql(pathAndQuery, authorization, cookie, "show authentication");
+    }
+
+    private HttpResult postSql(String pathAndQuery, String authorization, String cookie, String query)
+            throws IOException {
         return send(request(pathAndQuery, authorization, cookie)
                 // runs on the FE alone, unlike a query that needs a query queue slot and backends
-                .post(RequestBody.create(JSON, "{\"query\":\"show authentication\"}")).build());
+                .post(RequestBody.create(JSON, "{\"query\":\"" + query + "\"}")).build());
+    }
+
+    private HttpResult putStreamLoad(String authorization) throws IOException {
+        return send(request(STREAM_LOAD_API, authorization, null)
+                .put(RequestBody.create(JSON, "{}")).build());
     }
 
     private static Request.Builder request(String pathAndQuery, String authorization, String cookie) {
@@ -171,6 +201,14 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         }
     }
 
+    private static List<String> challenges(HttpResult result) {
+        return result.headers().values("WWW-Authenticate");
+    }
+
+    private static String sessionCookie(HttpResult login) {
+        return login.headers().values("Set-Cookie").get(0).split(";", 2)[0];
+    }
+
     private KerberosTestClient client(String principal) throws Exception {
         return new KerberosTestClient(principal, REALM, keytabFile, HTTP_SPN, KerberosTestClient.SPNEGO_OID, true);
     }
@@ -179,11 +217,100 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         return "Negotiate " + client("knox/localhost").firstTokenBase64();
     }
 
+    /** The reply of the server to the ticket of a client that asked for mutual authentication. */
+    private static byte[] replyToken(HttpResult result) {
+        for (String challenge : challenges(result)) {
+            if (challenge.startsWith("Negotiate ")) {
+                return Base64.getDecoder().decode(challenge.substring("Negotiate ".length()));
+            }
+        }
+        throw new AssertionError(String.valueOf(challenges(result)));
+    }
+
+    private static String base64(byte[] token) {
+        return Base64.getEncoder().encodeToString(token);
+    }
+
+    /** A DER tag-length-value element. */
+    private static byte[] der(int tag, byte[] content) {
+        ByteBuffer out = ByteBuffer.allocate(6 + content.length);
+        out.put((byte) tag);
+        if (content.length < 128) {
+            out.put((byte) content.length);
+        } else {
+            out.put((byte) 0x82);
+            out.putShort((short) content.length);
+        }
+        out.put(content);
+        byte[] encoded = new byte[out.position()];
+        out.flip();
+        out.get(encoded);
+        return encoded;
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.writeBytes(part);
+        }
+        return out.toByteArray();
+    }
+
+    /** The content of the element with the tag on one level of a DER structure. */
+    private static byte[] derContent(byte[] level, int tag) {
+        int pos = 0;
+        while (pos < level.length) {
+            int current = level[pos++] & 0xFF;
+            int length = level[pos++] & 0xFF;
+            if (length > 127) {
+                int bytes = length & 0x7F;
+                length = 0;
+                for (int i = 0; i < bytes; i++) {
+                    length = (length << 8) | (level[pos++] & 0xFF);
+                }
+            }
+            if (current == tag) {
+                return Arrays.copyOfRange(level, pos, pos + length);
+            }
+            pos += length;
+        }
+        throw new AssertionError("no element with tag " + tag);
+    }
+
+    private static final byte[] SPNEGO_OID = {0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02};
+    private static final byte[] KRB5_OID = {0x06, 0x09, 0x2A, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xF7, 0x12,
+            0x01, 0x02, 0x02};
+    private static final byte[] NTLM_OID = {0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, (byte) 0x82, 0x37, 0x02, 0x02,
+            0x0A};
+
+    /**
+     * A NegTokenInit of SPNEGO that offers NTLM first, with a token for it, and Kerberos second: the
+     * server picks Kerberos, and the handshake takes a second round.
+     */
+    private static byte[] negotiationOffer() {
+        byte[] fields = concat(der(0xA0, der(0x30, concat(NTLM_OID, KRB5_OID))),
+                der(0xA2, der(0x04, "ntlm negotiate".getBytes(StandardCharsets.US_ASCII))));
+        return der(0x60, concat(SPNEGO_OID, der(0xA0, der(0x30, fields))));
+    }
+
+    /** The NegTokenResp of RFC 4178 that carries the token for the mechanism the server chose. */
+    private static byte[] negotiationResponse(byte[] token) {
+        return der(0xA1, der(0x30, der(0xA2, der(0x04, token))));
+    }
+
+    private static byte[] responseToken(byte[] negotiationReply) {
+        return derContent(derContent(derContent(derContent(negotiationReply, 0xA1), 0x30), 0xA2), 0x04);
+    }
+
+    private static void assertTrueStartsWith(String value, String prefix) {
+        Assertions.assertTrue(value != null && value.startsWith(prefix), String.valueOf(value));
+    }
+
     @Test
     public void testAnonymousGetsNegotiateChallenge() throws Exception {
         HttpResult result = get("/", null, null);
         Assertions.assertEquals(401, result.code());
-        Assertions.assertEquals("Negotiate, Basic realm=\"\"", result.headers().get("WWW-Authenticate"));
+        Assertions.assertEquals(NEGOTIATE_CHALLENGE, challenges(result));
     }
 
     @Test
@@ -191,9 +318,7 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         KerberosTestClient alice = client("alice");
         HttpResult result = get("/", "Negotiate " + alice.firstTokenBase64(), null);
         Assertions.assertEquals(200, result.code(), result.body());
-        String reply = result.headers().get("WWW-Authenticate");
-        Assertions.assertTrue(reply != null && reply.startsWith("Negotiate "), String.valueOf(reply));
-        Assertions.assertTrue(alice.finish(Base64.getDecoder().decode(reply.substring("Negotiate ".length()))));
+        Assertions.assertTrue(alice.finish(replyToken(result)));
         Assertions.assertTrue(String.join(",", result.headers().values("Set-Cookie")).contains("STARROCKS_SESSION_ID="));
     }
 
@@ -201,7 +326,7 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     public void testCookieSkipsNegotiate() throws Exception {
         HttpResult login = get("/", "Negotiate " + client("alice").firstTokenBase64(), null);
         Assertions.assertEquals(200, login.code(), login.body());
-        String cookie = login.headers().values("Set-Cookie").get(0).split(";", 2)[0];
+        String cookie = sessionCookie(login);
 
         HttpResult withCookie = get("/", null, cookie);
         Assertions.assertEquals(200, withCookie.code());
@@ -216,32 +341,104 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     public void testNonAdminKerberosUserGets401() throws Exception {
         HttpResult result = get("/", "Negotiate " + client("bob").firstTokenBase64(), null);
         Assertions.assertEquals(401, result.code());
-        Assertions.assertEquals("Basic realm=\"\"", result.headers().get("WWW-Authenticate"));
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(result));
+        // the message carries names, so the page is not HTML
+        assertTrueStartsWith(result.headers().get("Content-Type"), "text/plain");
     }
 
     @Test
     public void testRestLoginBySpnego() throws Exception {
         HttpResult anonymous = postSql(SQL_API, null, null);
         Assertions.assertEquals(401, anonymous.code());
-        Assertions.assertEquals("Negotiate, Basic realm=\"\"", anonymous.headers().get("WWW-Authenticate"));
+        Assertions.assertEquals(NEGOTIATE_CHALLENGE, challenges(anonymous));
+        assertTrueStartsWith(anonymous.headers().get("Content-Type"), "application/json");
 
-        HttpResult result = postSql(SQL_API, "Negotiate " + client("alice").firstTokenBase64(), null);
+        KerberosTestClient alice = client("alice");
+        HttpResult result = postSql(SQL_API, "Negotiate " + alice.firstTokenBase64(), null);
         Assertions.assertEquals(200, result.code(), result.body());
         Assertions.assertTrue(result.body().contains("alice"), result.body());
+        // the SQL API streams its result past the common response head and still carries the reply
+        Assertions.assertTrue(alice.finish(replyToken(result)));
+    }
+
+    @Test
+    public void testDetailedMetricsCarryTheReplyToken() throws Exception {
+        KerberosTestClient alice = client("alice");
+        HttpResult result = get("/metrics?with_table_metrics=all", "Negotiate " + alice.firstTokenBase64(), null);
+        Assertions.assertEquals(200, result.code(), result.body());
+        Assertions.assertTrue(alice.finish(replyToken(result)));
+    }
+
+    @Test
+    public void testHandshakeNeedingASecondRoundIsContinued() throws Exception {
+        HttpResult offer = get("/", "Negotiate " + base64(negotiationOffer()), null);
+        Assertions.assertEquals(401, offer.code(), offer.body());
+        List<String> continuation = challenges(offer);
+        Assertions.assertEquals(2, continuation.size(), String.valueOf(continuation));
+        assertTrueStartsWith(continuation.get(0), "Negotiate ");
+        Assertions.assertEquals("Basic realm=\"\"", continuation.get(1));
+        // accept-incomplete: the server chose a mechanism and waits for the client's token for it
+        byte[] negResult = derContent(derContent(derContent(replyToken(offer), 0xA1), 0x30), 0xA0);
+        Assertions.assertArrayEquals(new byte[] {0x0A, 0x01, 0x01}, negResult);
+
+        // the client answers with its Kerberos token for the chosen mechanism
+        KerberosTestClient alice = new KerberosTestClient("alice", REALM, keytabFile, HTTP_SPN,
+                KerberosTestClient.KRB5_OID, true);
+        HttpResult answer = get("/", "Negotiate " + base64(negotiationResponse(alice.firstToken())), null);
+        Assertions.assertEquals(200, answer.code(), answer.body());
+        Assertions.assertTrue(String.join(",", answer.headers().values("Set-Cookie")).contains("STARROCKS_SESSION_ID="));
+        // the mutual authentication completes with the reply, wrapped for SPNEGO
+        Assertions.assertTrue(alice.finish(responseToken(replyToken(answer))));
+    }
+
+    @Test
+    public void testPinnedPrincipalLogsIntoItsUser() throws Exception {
+        executeAsRoot("drop user alice");
+        executeAsRoot("create user sr_alice identified with kerberos as 'alice@EXAMPLE.COM'");
+
+        HttpResult sql = postSql(SQL_API, "Negotiate " + client("alice").firstTokenBase64(), null);
+        Assertions.assertEquals(200, sql.code(), sql.body());
+        Assertions.assertTrue(sql.body().contains("sr_alice"), sql.body());
+    }
+
+    @Test
+    public void testRolesOfTheUsersGroupsApply() throws Exception {
+        // bob holds no role of his own: the admin role reaches him through a role bound to his group
+        new MockUp<FileGroupProvider>() {
+            @Mock
+            public InputStream getPath(String groupFileUrl) {
+                return new ByteArrayInputStream("eng: bob".getBytes(StandardCharsets.UTF_8));
+            }
+        };
+        GlobalStateMgr.getCurrentState().getAuthenticationMgr()
+                .replayCreateGroupProvider("engroups", Map.of("type", "file", "group_file_url", "unused"));
+        String[] savedGroupProvider = Config.group_provider;
+        Config.group_provider = new String[] {"engroups"};
+        try {
+            executeAsRoot("grant cluster_admin to external group eng");
+            // the page needs NODE, as does show broker
+            HttpResult page = get("/", "Negotiate " + client("bob").firstTokenBase64(), null);
+            Assertions.assertEquals(200, page.code(), page.body());
+            HttpResult sql = postSql(SQL_API, "Negotiate " + client("bob").firstTokenBase64(), null, "show broker");
+            Assertions.assertEquals(200, sql.code(), sql.body());
+            Assertions.assertFalse(sql.body().contains("\"status\":\"FAILED\""), sql.body());
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
     }
 
     @Test
     public void testInvalidTokenGetsBasicChallenge() throws Exception {
         HttpResult result = get("/", "Negotiate " + Base64.getEncoder().encodeToString(new byte[32]), null);
         Assertions.assertEquals(401, result.code());
-        Assertions.assertEquals("Basic realm=\"\"", result.headers().get("WWW-Authenticate"));
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(result));
     }
 
     @Test
     public void testEmptyTokenGetsBasicChallenge() throws Exception {
         HttpResult result = get("/", "Negotiate ", null);
         Assertions.assertEquals(401, result.code());
-        Assertions.assertEquals("Basic realm=\"\"", result.headers().get("WWW-Authenticate"));
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(result));
     }
 
     @Test
@@ -258,11 +455,24 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         try {
             HttpResult anonymous = get("/", null, null);
             Assertions.assertEquals(401, anonymous.code());
-            Assertions.assertEquals("Basic realm=\"\"", anonymous.headers().get("WWW-Authenticate"));
+            Assertions.assertEquals(BASIC_CHALLENGE, challenges(anonymous));
             Assertions.assertEquals(401, get("/", "Negotiate " + token, null).code());
         } finally {
             KerberosLoginManager.loginIfConfigured();
         }
+    }
+
+    @Test
+    public void testStreamLoadDoesNotOfferNegotiate() throws Exception {
+        // the load is redirected to a backend, which only authenticates with Basic
+        HttpResult anonymous = putStreamLoad(null);
+        Assertions.assertEquals(401, anonymous.code(), anonymous.body());
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(anonymous));
+
+        HttpResult byTicket = putStreamLoad("Negotiate " + client("alice").firstTokenBase64());
+        Assertions.assertEquals(401, byTicket.code(), byTicket.body());
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(byTicket));
+        Assertions.assertTrue(byTicket.body().contains("use basic authentication"), byTicket.body());
     }
 
     @Test
@@ -292,8 +502,16 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         assertTrueStartsWith(sql.headers().get("Content-Type"), "application/json");
     }
 
-    private static void assertTrueStartsWith(String value, String prefix) {
-        Assertions.assertTrue(value != null && value.startsWith(prefix), String.valueOf(value));
+    @Test
+    public void testUnknownDoAsUserGets401AsText() throws Exception {
+        HttpResult page = get("/?doAs=%3Cb%3Enobody%3C%2Fb%3E", knoxToken(), null);
+        Assertions.assertEquals(401, page.code(), page.body());
+        assertTrueStartsWith(page.headers().get("Content-Type"), "text/plain");
+        Assertions.assertTrue(page.body().contains("<b>nobody</b>"), page.body());
+
+        HttpResult sql = postSql(SQL_API + "?doAs=%3Cb%3Enobody%3C%2Fb%3E", knoxToken(), null);
+        Assertions.assertEquals(401, sql.code(), sql.body());
+        assertTrueStartsWith(sql.headers().get("Content-Type"), "application/json");
     }
 
     @Test
@@ -303,12 +521,17 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     @Test
-    public void testDoAsIgnoredWithCookie() throws Exception {
-        HttpResult login = get("/", "Negotiate " + client("alice").firstTokenBase64(), null);
-        String cookie = login.headers().values("Set-Cookie").get(0).split(";", 2)[0];
+    public void testDoAsIsNotServedFromAnotherUsersSession() throws Exception {
+        // alice is an admin: her session must not stand in for the user a gateway asks for
+        String cookie = sessionCookie(get("/", "Negotiate " + client("alice").firstTokenBase64(), null));
 
-        HttpResult sql = postSql(SQL_API + "?doAs=bob", rootAuth, null);
-        Assertions.assertTrue(sql.body().contains("root"), sql.body());
-        Assertions.assertEquals(200, get("/?doAs=bob", null, cookie).code());
+        HttpResult asBob = get("/?doAs=bob", knoxToken(), cookie);
+        Assertions.assertEquals(401, asBob.code(), asBob.body());
+
+        HttpResult asAlice = get("/?doAs=alice", knoxToken(), cookie);
+        Assertions.assertEquals(200, asAlice.code(), asAlice.body());
+
+        // nor does the session stand in when the ticket is missing altogether
+        Assertions.assertEquals(401, get("/?doAs=bob", null, cookie).code());
     }
 }

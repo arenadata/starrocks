@@ -37,6 +37,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -50,8 +52,13 @@ public class KerberosHttpAuthenticatorTest {
     // read by the fakes below; static because a fake outlives the test instance that created it
     private static boolean spnegoEnabled;
     private static boolean principalShared;
+    private static boolean established;
+    private static boolean emptyOutput;
     private static String srcPrincipal;
     private static AuthenticationException tokenFailure;
+    private static int contextsCreated;
+    private static int contextsClosed;
+    private static final List<byte[]> ACCEPTED_TOKENS = new ArrayList<>();
 
     private String savedProxyUsers;
 
@@ -59,8 +66,13 @@ public class KerberosHttpAuthenticatorTest {
     public void setUp() throws Exception {
         spnegoEnabled = true;
         principalShared = false;
+        established = true;
+        emptyOutput = false;
         srcPrincipal = null;
         tokenFailure = null;
+        contextsCreated = 0;
+        contextsClosed = 0;
+        ACCEPTED_TOKENS.clear();
         savedProxyUsers = Config.http_kerberos_proxyusers;
         Config.http_kerberos_proxyusers = "";
 
@@ -88,12 +100,23 @@ public class KerberosHttpAuthenticatorTest {
         };
         new MockUp<GssAcceptor>() {
             @Mock
-            public static GssAcceptor.GssAcceptResult acceptSingle(byte[] token, GSSCredential acceptor)
-                    throws AuthenticationException {
+            private void $init(GSSCredential acceptorCredential) {
+                contextsCreated++;
+            }
+
+            @Mock
+            public GssAcceptor.GssAcceptResult accept(byte[] token) throws AuthenticationException {
                 if (tokenFailure != null) {
                     throw tokenFailure;
                 }
-                return new GssAcceptor.GssAcceptResult(true, srcPrincipal, new byte[] {7});
+                ACCEPTED_TOKENS.add(token.clone());
+                byte[] outputToken = emptyOutput ? new byte[0] : new byte[] {7};
+                return new GssAcceptor.GssAcceptResult(established, established ? srcPrincipal : null, outputToken);
+            }
+
+            @Mock
+            public void close() {
+                contextsClosed++;
             }
         };
         new MockUp<BaseRequest>() {
@@ -125,6 +148,11 @@ public class KerberosHttpAuthenticatorTest {
 
     private static BaseRequest negotiateRequest(String uri, String headerValue) {
         return request(uri, headerValue);
+    }
+
+    /** A request whose token is a NegTokenResp, the answer to the token of an earlier request. */
+    private static BaseRequest continuationRequest() {
+        return negotiateRequest("/", "Negotiate " + Base64.getEncoder().encodeToString(new byte[] {(byte) 0xA1, 1}));
     }
 
     private static BaseRequest plainRequest(String uri) {
@@ -166,8 +194,8 @@ public class KerberosHttpAuthenticatorTest {
         AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
                 () -> KerberosHttpAuthenticator.authenticate(negotiateRequest("/system", TOKEN)));
         Assertions.assertTrue(e.getMessage().contains("not enabled"), e.getMessage());
-        Assertions.assertEquals("Basic realm=\"\"",
-                KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN)));
+        Assertions.assertEquals(List.of("Basic realm=\"\""),
+                KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN), true));
     }
 
     @Test
@@ -187,6 +215,37 @@ public class KerberosHttpAuthenticatorTest {
 
         createUser("create user bob identified with kerberos as 'bob@OTHERREALM.COM'");
         srcPrincipal = "bob@EXAMPLE.COM";
+        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+    }
+
+    @Test
+    public void testPinnedPrincipalFindsUserOfAnotherName() throws Exception {
+        createUser("create user alice2 identified with kerberos as 'alice@EXAMPLE.COM'");
+        srcPrincipal = "alice@EXAMPLE.COM";
+        Assertions.assertEquals("alice2", authenticate("/").getUser());
+    }
+
+    @Test
+    public void testAccountNamedByThePrincipalWinsOverPinnedOne() throws Exception {
+        createUser("create user alice identified with kerberos");
+        createUser("create user alice2 identified with kerberos as 'alice@EXAMPLE.COM'");
+        srcPrincipal = "alice@EXAMPLE.COM";
+        Assertions.assertEquals("alice", authenticate("/").getUser());
+    }
+
+    @Test
+    public void testPinnedPrincipalOfSeveralUsersIsRejected() throws Exception {
+        createUser("create user alice2 identified with kerberos as 'alice@EXAMPLE.COM'");
+        createUser("create user alice3 identified with kerberos as 'alice@EXAMPLE.COM'");
+        srcPrincipal = "alice@EXAMPLE.COM";
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+        Assertions.assertTrue(e.getMessage().contains("several StarRocks users"), e.getMessage());
+    }
+
+    @Test
+    public void testPinnedPrincipalHonorsAccountHost() throws Exception {
+        createUser("create user alice2@'10.0.0.1' identified with kerberos as 'alice@EXAMPLE.COM'");
+        srcPrincipal = "alice@EXAMPLE.COM";
         Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
     }
 
@@ -224,10 +283,54 @@ public class KerberosHttpAuthenticatorTest {
     }
 
     @Test
-    public void testChallenge() {
-        Assertions.assertEquals("Negotiate, Basic realm=\"\"",
-                KerberosHttpAuthenticator.challengeFor(plainRequest("/")));
-        Assertions.assertEquals("Basic realm=\"\"", KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN)));
+    public void testSecondRoundContinuesTheHandshakeOfTheClient() throws Exception {
+        createUser("create user alice identified with kerberos");
+        established = false;
+        int created = contextsCreated;
+        int closed = contextsClosed;
+        KerberosHttpAuthenticator.ContinueNegotiate pending = Assertions.assertThrows(
+                KerberosHttpAuthenticator.ContinueNegotiate.class, () -> authenticate("/"));
+        Assertions.assertArrayEquals(new byte[] {7}, pending.token());
+        Assertions.assertEquals(closed, contextsClosed);
+
+        established = true;
+        srcPrincipal = "alice@EXAMPLE.COM";
+        Assertions.assertEquals("alice", KerberosHttpAuthenticator.authenticate(continuationRequest()).user().getUser());
+        Assertions.assertEquals(created + 1, contextsCreated);
+        Assertions.assertEquals(closed + 1, contextsClosed);
+    }
+
+    @Test
+    public void testNewFirstTokenStartsTheHandshakeOver() throws Exception {
+        createUser("create user alice identified with kerberos");
+        established = false;
+        int created = contextsCreated;
+        int closed = contextsClosed;
+        Assertions.assertThrows(KerberosHttpAuthenticator.ContinueNegotiate.class, () -> authenticate("/"));
+
+        established = true;
+        srcPrincipal = "alice@EXAMPLE.COM";
+        Assertions.assertEquals("alice", authenticate("/").getUser());
+        Assertions.assertEquals(created + 2, contextsCreated);
+        Assertions.assertEquals(closed + 2, contextsClosed);
+    }
+
+    @Test
+    public void testContinuationWithoutAPendingHandshakeFails() {
+        tokenFailure = new AuthenticationException("kerberos handshake failed: Defective token");
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> KerberosHttpAuthenticator.authenticate(continuationRequest()));
+        Assertions.assertTrue(e.getMessage().contains("Defective token"), e.getMessage());
+    }
+
+    @Test
+    public void testUnfinishedHandshakeWithoutATokenFails() {
+        established = false;
+        emptyOutput = true;
+        int closed = contextsClosed;
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+        Assertions.assertTrue(e.getMessage().contains("no token for the client"), e.getMessage());
+        Assertions.assertEquals(closed + 1, contextsClosed);
     }
 
     @Test
@@ -285,6 +388,13 @@ public class KerberosHttpAuthenticatorTest {
     }
 
     @Test
+    public void testDoAsUser() {
+        Assertions.assertEquals("", KerberosHttpAuthenticator.doAsUser(plainRequest("/system")));
+        Assertions.assertEquals("", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?doAs=%20")));
+        Assertions.assertEquals("al ice", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?doAs=al%20ice")));
+    }
+
+    @Test
     public void testAuthorizationForwardable() {
         Assertions.assertTrue(KerberosHttpAuthenticator.isAuthorizationForwardable(plainRequest("/")));
         principalShared = false;
@@ -302,5 +412,21 @@ public class KerberosHttpAuthenticatorTest {
                 KerberosHttpAuthenticator.withDoAs("/api/v2/profile", doAsIce));
         Assertions.assertEquals("/api/v2/profile?query_id=q",
                 KerberosHttpAuthenticator.withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x", TOKEN)));
+    }
+
+    @Test
+    public void testChallenge() {
+        Assertions.assertEquals(List.of("Negotiate", "Basic realm=\"\""),
+                KerberosHttpAuthenticator.challengeFor(plainRequest("/"), true));
+        Assertions.assertEquals(List.of("Basic realm=\"\""),
+                KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN), true));
+        Assertions.assertEquals(List.of("Basic realm=\"\""),
+                KerberosHttpAuthenticator.challengeFor(plainRequest("/"), false));
+    }
+
+    @Test
+    public void testContinuationChallenge() {
+        Assertions.assertEquals(List.of("Negotiate Bw==", "Basic realm=\"\""),
+                KerberosHttpAuthenticator.continuationChallenges(new byte[] {7}));
     }
 }

@@ -15,6 +15,9 @@
 package com.starrocks.authentication;
 
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalListener;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.http.BaseRequest;
@@ -27,7 +30,10 @@ import org.apache.logging.log4j.Logger;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Kerberos SPNEGO login of HTTP requests: takes the Negotiate token of a request and resolves the
@@ -38,7 +44,25 @@ public final class KerberosHttpAuthenticator {
 
     private static final String NEGOTIATE_SCHEME = "Negotiate";
     private static final String BASIC_CHALLENGE = "Basic realm=\"\"";
-    private static final String NEGOTIATE_CHALLENGE = NEGOTIATE_SCHEME + ", " + BASIC_CHALLENGE;
+    private static final List<String> BASIC_CHALLENGES = List.of(BASIC_CHALLENGE);
+    private static final List<String> NEGOTIATE_CHALLENGES = List.of(NEGOTIATE_SCHEME, BASIC_CHALLENGE);
+
+    private static final long PENDING_HANDSHAKE_SECONDS = 30;
+    private static final long PENDING_HANDSHAKES_MAX = 1000;
+
+    /**
+     * Handshakes waiting for the next token of their client, by client address. HTTP carries one
+     * token per request, so a handshake that needs a second round lives here until that request.
+     */
+    private static final Cache<String, GssAcceptor> PENDING_HANDSHAKES = CacheBuilder.newBuilder()
+            .maximumSize(PENDING_HANDSHAKES_MAX)
+            .expireAfterWrite(PENDING_HANDSHAKE_SECONDS, TimeUnit.SECONDS)
+            .removalListener((RemovalListener<String, GssAcceptor>) notification -> {
+                if (notification.wasEvicted()) {
+                    notification.getValue().close();
+                }
+            })
+            .build();
 
     /** Authenticated request: the user and the reply token for the WWW-Authenticate header. */
     public record Result(UserIdentity user, byte[] replyToken) {
@@ -51,6 +75,20 @@ public final class KerberosHttpAuthenticator {
         }
     }
 
+    /** The handshake is not finished: the client has to answer with the carried token. */
+    public static final class ContinueNegotiate extends AccessDeniedException {
+        private final byte[] token;
+
+        public ContinueNegotiate(byte[] token) {
+            super("kerberos handshake needs another round");
+            this.token = token;
+        }
+
+        public byte[] token() {
+            return token;
+        }
+    }
+
     private KerberosHttpAuthenticator() {
     }
 
@@ -59,13 +97,33 @@ public final class KerberosHttpAuthenticator {
         return schemeOf(request.getAuthorizationHeader()).equalsIgnoreCase(NEGOTIATE_SCHEME);
     }
 
+    /** The user a request asks to act for with {@code doAs}, or empty when it names none. */
+    public static String doAsUser(BaseRequest request) {
+        return Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
+    }
+
     /**
-     * Value of the WWW-Authenticate header of a 401. Negotiate is offered to a request that has
-     * not tried it yet and is not repeated to one that failed with it.
+     * Values of the WWW-Authenticate header of a 401, one field per scheme: clients take the scheme
+     * from the first word of a field, so two schemes must not share one. Negotiate is offered to a
+     * request that has not tried it yet and is not repeated to one that failed with it.
      */
-    public static String challengeFor(BaseRequest request) {
-        boolean offerNegotiate = KerberosLoginManager.isHttpSpnegoEnabled() && !isNegotiate(request);
-        return offerNegotiate ? NEGOTIATE_CHALLENGE : BASIC_CHALLENGE;
+    public static List<String> challengeFor(BaseRequest request, boolean negotiateAllowed) {
+        boolean offerNegotiate = negotiateAllowed && KerberosLoginManager.isHttpSpnegoEnabled()
+                && !isNegotiate(request);
+        return offerNegotiate ? NEGOTIATE_CHALLENGES : BASIC_CHALLENGES;
+    }
+
+    /** The WWW-Authenticate field that carries a token to the client, for its mutual authentication or to continue. */
+    public static String negotiateHeader(byte[] token) {
+        return NEGOTIATE_SCHEME + " " + Base64.getEncoder().encodeToString(token);
+    }
+
+    /**
+     * Values of the WWW-Authenticate header of the 401 that continues a handshake: the token for the
+     * client, and Basic for a client that cannot continue.
+     */
+    public static List<String> continuationChallenges(byte[] token) {
+        return List.of(negotiateHeader(token), BASIC_CHALLENGE);
     }
 
     /**
@@ -80,7 +138,7 @@ public final class KerberosHttpAuthenticator {
 
         GssAcceptor.GssAcceptResult accepted;
         try {
-            accepted = GssAcceptor.acceptSingle(token, KerberosLoginManager.httpAcceptorCredential());
+            accepted = acceptToken(token, request.getHostString());
         } catch (AuthenticationException e) {
             LOG.warn("negotiate token rejected, remote ip {}: {}", request.getHostString(), e.getMessage());
             throw new AccessDeniedException(e.getMessage());
@@ -90,31 +148,70 @@ public final class KerberosHttpAuthenticator {
             throw new AccessDeniedException("kerberos handshake completed without a source principal");
         }
 
-        String userName = shortName(sourcePrincipal);
-        String doAs = Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
-        if (!doAs.isEmpty()) {
-            if (!isProxy(sourcePrincipal)) {
-                LOG.warn("principal {} is not allowed to act for user {}, remote ip {}",
-                        sourcePrincipal, doAs, request.getHostString());
-                throw new ProxyDeniedException(
-                        sourcePrincipal + " is not allowed to act for other users (doAs=" + doAs + ")");
-            }
-            userName = doAs;
+        String doAs = doAsUser(request);
+        if (!doAs.isEmpty() && !isProxy(sourcePrincipal)) {
+            LOG.warn("principal {} is not allowed to act for user {}, remote ip {}",
+                    sourcePrincipal, doAs, request.getHostString());
+            throw new ProxyDeniedException(
+                    sourcePrincipal + " is not allowed to act for other users (doAs=" + doAs + ")");
         }
+        String userName = doAs.isEmpty() ? shortName(sourcePrincipal) : doAs;
 
-        Map.Entry<UserIdentity, UserAuthenticationInfo> account = resolveAccount(userName, request);
+        Map.Entry<UserIdentity, UserAuthenticationInfo> account = doAs.isEmpty()
+                ? accountForPrincipal(sourcePrincipal, request) : resolveAccount(doAs, request);
         if (account == null) {
             LOG.warn("no StarRocks user identified with kerberos for principal {}, user name '{}', remote ip {}",
                     sourcePrincipal, userName, request.getHostString());
             throw new AccessDeniedException(
                     "no StarRocks user '" + userName + "' identified with kerberos for principal " + sourcePrincipal);
         }
-        // A proxied request names its user by doAs, so its account is not matched against the principal.
-        if (doAs.isEmpty() && !KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
-                account.getValue().getAuthString(), sourcePrincipal)) {
-            throw new AccessDeniedException("principal " + sourcePrincipal + " does not match user " + userName);
-        }
         return new Result(account.getKey(), accepted.outputToken());
+    }
+
+    /**
+     * Feeds the token to the handshake of the client. A handshake that its first token leaves
+     * unfinished, as SPNEGO mechanism negotiation does, is kept for the next request of the client.
+     */
+    private static GssAcceptor.GssAcceptResult acceptToken(byte[] token, String client)
+            throws AuthenticationException, AccessDeniedException {
+        // taken out of the cache, so it is disposed here and not by an eviction
+        GssAcceptor pending = PENDING_HANDSHAKES.getIfPresent(client);
+        if (pending != null) {
+            PENDING_HANDSHAKES.invalidate(client);
+        }
+
+        GssAcceptor acceptor;
+        if (pending != null && isContinuation(token)) {
+            acceptor = pending;
+        } else {
+            if (pending != null) {
+                pending.close();
+            }
+            acceptor = new GssAcceptor(KerberosLoginManager.httpAcceptorCredential());
+        }
+
+        GssAcceptor.GssAcceptResult result;
+        try {
+            result = acceptor.accept(token);
+            if (result.established()) {
+                acceptor.close();
+                return result;
+            }
+            if (result.outputToken() == null || result.outputToken().length == 0) {
+                throw new AuthenticationException(
+                        "kerberos handshake did not complete and has no token for the client");
+            }
+        } catch (AuthenticationException | RuntimeException e) {
+            acceptor.close();
+            throw e;
+        }
+        PENDING_HANDSHAKES.put(client, acceptor);
+        throw new ContinueNegotiate(result.outputToken());
+    }
+
+    /** True for a NegTokenResp of SPNEGO, the token that answers an earlier one; no first token starts so. */
+    private static boolean isContinuation(byte[] token) {
+        return token.length > 0 && (token[0] == (byte) 0xA1 || token[0] == 0x61);
     }
 
     /**
@@ -143,7 +240,7 @@ public final class KerberosHttpAuthenticator {
 
     /** The path of a request forwarded to another FE: it keeps the {@code doAs} of the original one. */
     public static String withDoAs(String queryPath, BaseRequest request) {
-        String doAs = Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
+        String doAs = doAsUser(request);
         if (doAs.isEmpty()) {
             return queryPath;
         }
@@ -172,6 +269,28 @@ public final class KerberosHttpAuthenticator {
         String trimmed = Strings.nullToEmpty(header).trim();
         int space = trimmed.indexOf(' ');
         return space < 0 ? trimmed : trimmed.substring(0, space);
+    }
+
+    /**
+     * The kerberos account of a principal: the account named by its user part when that matches the
+     * principal, or else the account pinned to the principal with AS. A principal pinned to several
+     * users maps to none of them.
+     */
+    private static Map.Entry<UserIdentity, UserAuthenticationInfo> accountForPrincipal(String principal,
+            BaseRequest request) throws AccessDeniedException {
+        Map.Entry<UserIdentity, UserAuthenticationInfo> account = resolveAccount(shortName(principal), request);
+        if (account != null && KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
+                account.getValue().getAuthString(), principal)) {
+            return account;
+        }
+
+        Set<String> pinnedUsers = GlobalStateMgr.getCurrentState().getAuthenticationMgr()
+                .getUsersPinnedToPrincipal(principal, request.getHostString());
+        if (pinnedUsers.size() > 1) {
+            throw new AccessDeniedException(
+                    "principal " + principal + " is pinned to several StarRocks users " + pinnedUsers);
+        }
+        return pinnedUsers.isEmpty() ? null : resolveAccount(pinnedUsers.iterator().next(), request);
     }
 
     /**

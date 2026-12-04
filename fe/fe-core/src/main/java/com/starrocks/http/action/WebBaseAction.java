@@ -35,6 +35,7 @@
 package com.starrocks.http.action;
 
 import com.google.common.base.Strings;
+import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
@@ -62,6 +63,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public class WebBaseAction extends BaseAction {
@@ -169,7 +171,9 @@ public class WebBaseAction extends BaseAction {
             return true;
         }
 
-        if (checkCookie(request, response)) {
+        // A request that names a user by doAs is never served from a session: the session may belong
+        // to another user behind the same client, as with a gateway.
+        if (KerberosHttpAuthenticator.doAsUser(request).isEmpty() && checkCookie(request, response)) {
             return true;
         }
 
@@ -178,10 +182,13 @@ public class WebBaseAction extends BaseAction {
         try {
             KerberosHttpAuthenticator.Result negotiated = authenticateNegotiate(request, response);
             UserIdentity currentUser;
+            Set<String> groups = Set.of();
             if (negotiated != null) {
                 currentUser = negotiated.user();
                 authInfo.fullUserName = currentUser.getUser();
                 authInfo.remoteIp = request.getHostString();
+                groups = AuthenticationHandler.getGroups(currentUser, currentUser.getUser(),
+                        List.of(Config.group_provider));
             } else {
                 authInfo = getAuthorizationInfo(request);
                 currentUser = checkPassword(authInfo);
@@ -190,7 +197,9 @@ public class WebBaseAction extends BaseAction {
                 try {
                     ConnectContext context = new ConnectContext();
                     context.setCurrentUserIdentity(currentUser);
-                    context.setCurrentRoleIds(currentUser);
+                    // the groups, too: a role bound to a group only counts for a context carrying the group
+                    context.setGroups(groups);
+                    context.setCurrentRoleIds(currentUser, groups);
 
                     Authorizer.checkSystemAction(context, PrivilegeType.NODE);
                 } catch (AccessDeniedException e) {
@@ -200,6 +209,7 @@ public class WebBaseAction extends BaseAction {
             request.setAuthorized(true);
             SessionValue value = new SessionValue();
             value.currentUser = currentUser;
+            value.groups = groups;
             addSession(request, response, value);
 
             ConnectContext ctx = new ConnectContext(null);
@@ -208,11 +218,15 @@ public class WebBaseAction extends BaseAction {
             ctx.setRemoteIP(authInfo.remoteIp);
             ctx.setCurrentUserIdentity(currentUser);
             ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
-            ctx.setCurrentRoleIds(currentUser);
+            ctx.setGroups(groups);
+            ctx.setCurrentRoleIds(currentUser, groups);
 
             ctx.setThreadLocalInfo();
 
             return true;
+        } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
+            writeNegotiateContinuation(request, response, e);
+            return false;
         } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
             // echoes the requested doAs, so it must not be rendered as HTML
             response.setContentType("text/plain; charset=UTF-8");
@@ -220,7 +234,9 @@ public class WebBaseAction extends BaseAction {
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
             return false;
         } catch (AccessDeniedException e) {
-            response.appendContent("Authentication Failed. <br/> " + e.getMessage());
+            // the message may carry names of the request, so it is not rendered as HTML
+            response.setContentType("text/plain; charset=UTF-8");
+            response.appendContent("Authentication Failed. " + Strings.nullToEmpty(e.getMessage()));
             writeAuthResponse(request, response);
             return false;
         }
@@ -241,7 +257,7 @@ public class WebBaseAction extends BaseAction {
                 try {
                     ConnectContext context = new ConnectContext();
                     context.setCurrentUserIdentity(sessionValue.currentUser);
-                    context.setCurrentRoleIds(sessionValue.currentUser);
+                    context.setCurrentRoleIds(sessionValue.currentUser, sessionValue.groups);
                     Authorizer.checkSystemAction(context, PrivilegeType.NODE);
                 } catch (AccessDeniedException e) {
                     checkUserOwnsAdminRole(sessionValue.currentUser);
@@ -261,7 +277,7 @@ public class WebBaseAction extends BaseAction {
                 ctx.setRemoteIP(request.getHostString());
                 ctx.setCurrentUserIdentity(sessionValue.currentUser);
                 ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
-                ctx.setCurrentRoleIds(sessionValue.currentUser);
+                ctx.setCurrentRoleIds(sessionValue.currentUser, sessionValue.groups);
 
                 ctx.setThreadLocalInfo();
                 return true;
@@ -283,8 +299,8 @@ public class WebBaseAction extends BaseAction {
     }
 
     protected void writeAuthResponse(BaseRequest request, BaseResponse response) {
-        response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
-                KerberosHttpAuthenticator.challengeFor(request));
+        response.updateHeaders(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                KerberosHttpAuthenticator.challengeFor(request, supportNegotiate()));
         writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
     }
 

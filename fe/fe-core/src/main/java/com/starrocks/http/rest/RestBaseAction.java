@@ -39,6 +39,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
@@ -113,6 +114,10 @@ public class RestBaseAction extends BaseAction {
         try {
             url = WebUtils.sanitizeHttpReqUri(request.getRequest().uri());
             execute(request, response);
+        } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
+            response.setContentType(JSON_CONTENT_TYPE);
+            response.appendContent(new RestBaseResult(e.getMessage()).toJson());
+            writeNegotiateContinuation(request, response, e);
         } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
             LOG.warn("failed to process url: {}", url, e);
             // echoes the requested doAs, so it must not be rendered as HTML
@@ -121,8 +126,10 @@ public class RestBaseAction extends BaseAction {
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
         } catch (AccessDeniedException accessDeniedException) {
             LOG.warn("failed to process url: {}", url, accessDeniedException);
-            response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
-                    KerberosHttpAuthenticator.challengeFor(request));
+            // the body may carry names of the request, so it is served as JSON
+            response.setContentType(JSON_CONTENT_TYPE);
+            response.updateHeaders(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                    KerberosHttpAuthenticator.challengeFor(request, supportNegotiate()));
             response.appendContent(new RestBaseResult(getErrorRespWhenUnauthorized(accessDeniedException)).toJson());
             writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
         } catch (DdlException e) {
@@ -174,6 +181,8 @@ public class RestBaseAction extends BaseAction {
         }
 
         HttpConnectContext ctx = request.getConnectContext();
+        // the SQL API streams its result past the response headers and takes the reply from the context
+        ctx.setNegotiateReply(negotiated != null ? negotiated.replyToken() : null);
 
         // Change user for ConnectContext if necessary
         UserIdentity prevUserIdentity = ctx.getCurrentUserIdentity();
@@ -182,6 +191,10 @@ public class RestBaseAction extends BaseAction {
 
         ctx.setCurrentUserIdentity(currentUser);
         ctx.setCurrentRoleIds(currentUser);
+        if (negotiated != null) {
+            // the groups of the user and the roles bound to them, as the mysql login has them
+            AuthenticationHandler.setGroupsAndRoles(ctx, currentUser);
+        }
         ctx.setQualifiedUser(authInfo.fullUserName);
 
         if (ctx.isRegistered() && prevUserName != null && !prevUserName.equals(authInfo.fullUserName)) {
