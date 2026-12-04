@@ -329,6 +329,7 @@ public class KerberosLoginManager {
             login.module.initialize(login.subject, null, null, options);
             try {
                 if (!login.module.login() || !login.module.commit()) {
+                    login.logout();
                     throw new LoginException("login or commit returned false");
                 }
             } catch (LoginException e) {

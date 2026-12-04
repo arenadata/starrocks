@@ -17,15 +17,20 @@ package com.starrocks.http.rest.v2;
 import com.google.common.reflect.TypeToken;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonSyntaxException;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.common.Pair;
+import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.common.util.ProfileManager;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.http.BaseRequest;
 import com.starrocks.http.StarRocksHttpTestCase;
 import com.starrocks.http.rest.ActionStatus;
 import com.starrocks.http.rest.RestBaseAction;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.system.Frontend;
+import io.netty.handler.codec.http.HttpMethod;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -41,6 +46,11 @@ import java.util.List;
 public class ProfileActionV2Test extends StarRocksHttpTestCase {
 
     private static final String QUERY_PLAN_URI = "/api/v2/profile";
+    private static final String NEGOTIATED_QUERY_ID = "6f3d7f11-36ca-4d36-92f0-39e15c3d84de";
+
+    // read and written by the fakes of fakeNegotiateLogin; static because a static fake sees no instance state
+    private static boolean httpPrincipalShared;
+    private static final List<String> FORWARDED = new ArrayList<>();
 
     @Test
     public void testQueryProfile() throws IOException {
@@ -53,6 +63,66 @@ public class ProfileActionV2Test extends StarRocksHttpTestCase {
         String respStr = response.body().string();
         Assertions.assertEquals(response.code(), 404);
         Assertions.assertTrue(respStr.contains("Query id eaff21d2-3734-11ee-909f-8e20563011de not found."));
+    }
+
+    @Test
+    public void testNegotiateRequestIsNotForwardedWithPerHostPrincipal() throws Exception {
+        fakeNegotiateLogin(false);
+
+        Response response = getProfileFromAllFrontends();
+
+        Assertions.assertEquals(404, response.code());
+        Assertions.assertTrue(FORWARDED.isEmpty(), FORWARDED.toString());
+    }
+
+    @Test
+    public void testNegotiateRequestIsForwardedWithSharedPrincipal() throws Exception {
+        fakeNegotiateLogin(true);
+
+        getProfileFromAllFrontends();
+
+        // the other FE gets the same ticket and doAs, so it resolves the same user
+        Assertions.assertEquals(List.of("Negotiate AAAA /api/v2/profile?query_id=" + NEGOTIATED_QUERY_ID + "&doAs=alice"),
+                FORWARDED);
+    }
+
+    /**
+     * Lets Negotiate requests log in as root without a ticket and records the forwarded requests
+     * in {@link #FORWARDED} as "authorization path".
+     */
+    private static void fakeNegotiateLogin(boolean principalShared) {
+        httpPrincipalShared = principalShared;
+        FORWARDED.clear();
+        new MockUp<KerberosLoginManager>() {
+            @Mock
+            public static boolean isHttpPrincipalShared() {
+                return httpPrincipalShared;
+            }
+        };
+        new MockUp<KerberosHttpAuthenticator>() {
+            @Mock
+            public static KerberosHttpAuthenticator.Result authenticate(BaseRequest request) {
+                return new KerberosHttpAuthenticator.Result(UserIdentity.ROOT, new byte[0]);
+            }
+        };
+        new MockUp<RestBaseAction>() {
+            @Mock
+            public static List<String> fetchResultFromOtherFrontendNodes(String queryPath, String authorization,
+                    HttpMethod method, Boolean returnMultipleResults) {
+                FORWARDED.add(authorization + " " + queryPath);
+                return List.of();
+            }
+        };
+    }
+
+    private Response getProfileFromAllFrontends() throws IOException {
+        Request request = new Request.Builder()
+                .get()
+                .addHeader("Authorization", "Negotiate AAAA")
+                .url("http://localhost:" + HTTP_PORT + QUERY_PLAN_URI + "?query_id=" + NEGOTIATED_QUERY_ID
+                        + "&is_request_all_frontend=true&doAs=alice")
+                .build();
+        return networkClient.newCall(request).execute();
     }
 
     @Test

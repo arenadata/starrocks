@@ -295,9 +295,12 @@ public class KerberosHttpAuthenticatorTest {
 
     @Test
     public void testWithDoAs() {
-        Assertions.assertEquals("/api/v2/profile?query_id=q&doAs=al+ice", KerberosHttpAuthenticator
-                .withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x?doAs=al%20ice", TOKEN)));
-        Assertions.assertEquals("/api/v2/profile?query_id=q", KerberosHttpAuthenticator
-                .withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x", TOKEN)));
+        BaseRequest doAsIce = negotiateRequest("/x?doAs=al%20ice", TOKEN);
+        Assertions.assertEquals("/api/v2/profile?query_id=q&doAs=al+ice",
+                KerberosHttpAuthenticator.withDoAs("/api/v2/profile?query_id=q", doAsIce));
+        Assertions.assertEquals("/api/v2/profile?doAs=al+ice",
+                KerberosHttpAuthenticator.withDoAs("/api/v2/profile", doAsIce));
+        Assertions.assertEquals("/api/v2/profile?query_id=q",
+                KerberosHttpAuthenticator.withDoAs("/api/v2/profile?query_id=q", negotiateRequest("/x", TOKEN)));
     }
 }

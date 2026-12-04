@@ -279,14 +279,21 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     @Test
     public void testDoAsWithoutProxyIs403() throws Exception {
         Config.http_kerberos_proxyusers = "";
-        HttpResult page = get("/?doAs=alice", knoxToken(), null);
+        HttpResult page = get("/?doAs=%3Cb%3Ealice%3C%2Fb%3E", knoxToken(), null);
         Assertions.assertEquals(403, page.code(), page.body());
-        Assertions.assertTrue(page.body().contains("knox/localhost@EXAMPLE.COM") && page.body().contains("alice"),
+        Assertions.assertTrue(page.body().contains("knox/localhost@EXAMPLE.COM") && page.body().contains("<b>alice</b>"),
                 page.body());
+        // the message echoes doAs, so a browser must not render it as HTML
+        assertTrueStartsWith(page.headers().get("Content-Type"), "text/plain");
 
         HttpResult sql = postSql(SQL_API + "?doAs=alice", knoxToken(), null);
         Assertions.assertEquals(403, sql.code(), sql.body());
         Assertions.assertTrue(sql.body().contains("knox/localhost@EXAMPLE.COM"), sql.body());
+        assertTrueStartsWith(sql.headers().get("Content-Type"), "application/json");
+    }
+
+    private static void assertTrueStartsWith(String value, String prefix) {
+        Assertions.assertTrue(value != null && value.startsWith(prefix), String.valueOf(value));
     }
 
     @Test

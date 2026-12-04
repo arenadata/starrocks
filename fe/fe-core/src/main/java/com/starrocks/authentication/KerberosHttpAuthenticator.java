@@ -144,7 +144,11 @@ public final class KerberosHttpAuthenticator {
     /** The path of a request forwarded to another FE: it keeps the {@code doAs} of the original one. */
     public static String withDoAs(String queryPath, BaseRequest request) {
         String doAs = Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
-        return doAs.isEmpty() ? queryPath : queryPath + "&doAs=" + URLEncoder.encode(doAs, StandardCharsets.UTF_8);
+        if (doAs.isEmpty()) {
+            return queryPath;
+        }
+        String separator = queryPath.contains("?") ? "&" : "?";
+        return queryPath + separator + "doAs=" + URLEncoder.encode(doAs, StandardCharsets.UTF_8);
     }
 
     /** The decoded token of a Negotiate header. */

@@ -214,6 +214,8 @@ public class WebBaseAction extends BaseAction {
 
             return true;
         } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
+            // echoes the requested doAs, so it must not be rendered as HTML
+            response.setContentType("text/plain; charset=UTF-8");
             response.appendContent(e.getMessage());
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
             return false;
