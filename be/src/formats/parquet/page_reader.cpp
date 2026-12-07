@@ -40,13 +40,28 @@ static constexpr size_t kDefaultPageHeaderSize = 16 * 1024;
 // 16MB is borrowed from Arrow
 static constexpr size_t kMaxPageHeaderSize = 16 * 1024 * 1024;
 
-PageReader::PageReader(io::SeekableInputStream* stream, uint64_t start_offset, uint64_t length, uint64_t num_values,
-                       const ColumnReaderOptions& opts, const tparquet::CompressionCodec::type codec)
+static bool may_have_legacy_impala_dictionary(const tparquet::ColumnChunk& chunk, const FileMetaData* file) {
+    const auto& column = chunk.meta_data;
+    if (column.codec != tparquet::CompressionCodec::ZSTD || !chunk.__isset.meta_data || chunk.__isset.crypto_metadata ||
+        chunk.__isset.encrypted_column_metadata || column.num_values <= 0 || !column.__isset.statistics ||
+        file == nullptr || !file->t_metadata().__isset.created_by ||
+        file->t_metadata().created_by.rfind("impala version ", 0) != 0) {
+        return false;
+    }
+    const auto& stats = column.statistics;
+    return stats.__isset.null_count && stats.null_count == column.num_values && !stats.__isset.min &&
+           !stats.__isset.max && !stats.__isset.min_value && !stats.__isset.max_value &&
+           (!stats.__isset.distinct_count || stats.distinct_count == 0);
+}
+
+PageReader::PageReader(io::SeekableInputStream* stream, uint64_t start_offset, uint64_t length,
+                       const tparquet::ColumnChunk& chunk, const ColumnReaderOptions& opts)
         : _stream(stream),
           _finish_offset(start_offset + length),
-          _num_values_total(num_values),
+          _num_values_total(chunk.meta_data.num_values),
           _opts(opts),
-          _codec(codec) {
+          _codec(chunk.meta_data.codec),
+          _may_have_legacy_impala_dictionary(may_have_legacy_impala_dictionary(chunk, opts.file_meta_data)) {
     if (_opts.use_file_pagecache) {
         _cache = DataCache::GetInstance()->page_cache();
         _init_page_cache_key();
@@ -277,6 +292,18 @@ bool PageReader::_cache_decompressed_data() {
 }
 
 Status PageReader::_decompress_page(starrocks::Slice& input, starrocks::Slice* output) {
+    // Older Impala writers stored the full ZSTD_compressBound(0) buffer instead of an empty frame.
+    // The payload has already been consumed, including on cache fill. Keep the empty dictionary
+    // and let the normal decoder handle subsequent data pages.
+    static constexpr int32_t kImpalaEmptyZstdBufferSize = 64;
+    if (_may_have_legacy_impala_dictionary && _cur_header.type == tparquet::PageType::DICTIONARY_PAGE &&
+        _cur_header.__isset.dictionary_page_header && _cur_header.dictionary_page_header.num_values == 0 &&
+        !_cur_header.__isset.crc && _cur_header.uncompressed_page_size == 0 &&
+        _cur_header.compressed_page_size == kImpalaEmptyZstdBufferSize && input.size == kImpalaEmptyZstdBufferSize) {
+        *output = Slice();
+        return Status::OK();
+    }
+
     if (_compress_codec == nullptr) {
         auto compress_type = ParquetUtils::convert_compression_codec(_codec);
         RETURN_IF_ERROR(get_block_compression_codec(compress_type, &_compress_codec));

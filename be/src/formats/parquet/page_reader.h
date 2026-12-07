@@ -36,11 +36,11 @@ namespace starrocks::parquet {
 
 struct ColumnReaderOptions;
 
-// Used to parse page header of column chunk. This class don't parse page's type.
+// Reads page headers and decompresses page bodies within one column chunk.
 class PageReader {
 public:
-    PageReader(io::SeekableInputStream* stream, size_t start, size_t length, size_t num_values,
-               const ColumnReaderOptions& opts, const tparquet::CompressionCodec::type codec);
+    PageReader(io::SeekableInputStream* stream, size_t start, size_t length, const tparquet::ColumnChunk& chunk,
+               const ColumnReaderOptions& opts);
 
     ~PageReader() = default;
 
@@ -110,6 +110,7 @@ private:
     std::string _page_cache_key;
 
     const tparquet::CompressionCodec::type _codec;
+    const bool _may_have_legacy_impala_dictionary;
     const BlockCompressionCodec* _compress_codec = nullptr;
 
     using BufferPtr = std::unique_ptr<std::vector<uint8_t>>;

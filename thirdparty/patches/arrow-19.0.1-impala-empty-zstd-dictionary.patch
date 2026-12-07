@@ -1,0 +1,101 @@
+--- a/cpp/src/parquet/column_reader.cc
++++ b/cpp/src/parquet/column_reader.cc
+@@ -245,10 +245,12 @@
+  public:
+   SerializedPageReader(std::shared_ptr<ArrowInputStream> stream, int64_t total_num_values,
+                        Compression::type codec, const ReaderProperties& properties,
+-                       const CryptoContext* crypto_ctx, bool always_compressed)
++                       const CryptoContext* crypto_ctx, bool always_compressed,
++                       bool legacy_impala_dictionary = false)
+       : properties_(properties),
+         stream_(std::move(stream)),
+         decompression_buffer_(AllocateBuffer(properties_.memory_pool(), 0)),
++        legacy_impala_dictionary_(legacy_impala_dictionary),
+         page_ordinal_(0),
+         seen_num_values_(0),
+         total_num_values_(total_num_values),
+@@ -296,6 +298,7 @@
+   std::unique_ptr<::arrow::util::Codec> decompressor_;
+   std::shared_ptr<ResizableBuffer> decompression_buffer_;
+
++  const bool legacy_impala_dictionary_;
+   bool always_compressed_;
+
+   // The fields below are used for calculation of AAD (additional authenticated data)
+@@ -508,8 +511,17 @@
+           current_page_header_.dictionary_page_header;
+       bool is_sorted = dict_header.__isset.is_sorted ? dict_header.is_sorted : false;
+
+-      page_buffer =
+-          DecompressIfNeeded(std::move(page_buffer), compressed_len, uncompressed_len);
++      // Some Impala writers emitted ZSTD_compressBound(0) bytes instead of
++      // an empty frame. Consume the payload before returning an empty dictionary.
++      constexpr int kImpalaEmptyZstdBufferSize = 64;
++      if (legacy_impala_dictionary_ && current_page_header_.__isset.dictionary_page_header &&
++          !current_page_header_.__isset.crc && dict_header.num_values == 0 &&
++          uncompressed_len == 0 && compressed_len == kImpalaEmptyZstdBufferSize) {
++        page_buffer = ::arrow::SliceBuffer(page_buffer, 0, 0);
++      } else {
++        page_buffer =
++            DecompressIfNeeded(std::move(page_buffer), compressed_len, uncompressed_len);
++      }
+
+       return std::make_shared<DictionaryPage>(page_buffer, dict_header.num_values,
+                                               LoadEnumSafe(&dict_header.encoding),
+@@ -597,6 +609,17 @@
+ }
+
+ }  // namespace
++
++namespace internal {
++// Keep the compatibility path private to unencrypted, all-null Impala chunks.
++std::unique_ptr<PageReader> OpenLegacyImpalaPageReader(
++    std::shared_ptr<ArrowInputStream> stream, int64_t num_values,
++    const ReaderProperties& properties, bool always_compressed) {
++  return std::make_unique<SerializedPageReader>(
++      std::move(stream), num_values, Compression::ZSTD, properties, nullptr,
++      always_compressed, /*legacy_impala_dictionary=*/true);
++}
++}  // namespace internal
+
+ std::unique_ptr<PageReader> PageReader::Open(std::shared_ptr<ArrowInputStream> stream,
+                                              int64_t total_num_values,
+--- a/cpp/src/parquet/file_reader.cc
++++ b/cpp/src/parquet/file_reader.cc
+@@ -49,11 +49,19 @@
+ #include "parquet/platform.h"
+ #include "parquet/properties.h"
+ #include "parquet/schema.h"
++#include "parquet/statistics.h"
+ #include "parquet/types.h"
+
+ using arrow::internal::AddWithOverflow;
+
+ namespace parquet {
++
++namespace internal {
++// Keep the compatibility path private to unencrypted, all-null Impala chunks.
++std::unique_ptr<PageReader> OpenLegacyImpalaPageReader(
++    std::shared_ptr<ArrowInputStream> stream, int64_t num_values,
++    const ReaderProperties& properties, bool always_compressed);
++}  // namespace internal
+
+ namespace {
+ bool IsColumnChunkFullyDictionaryEncoded(const ColumnChunkMetaData& col) {
+@@ -254,6 +262,16 @@
+
+     // Column is encrypted only if crypto_metadata exists.
+     if (!crypto_metadata) {
++      if (col->compression() == Compression::ZSTD && col->num_values() > 0 &&
++          file_metadata_->created_by().rfind("impala version ", 0) == 0) {
++        const auto stats = col->statistics();
++        if (stats && stats->HasNullCount() && stats->null_count() == col->num_values() &&
++            !stats->HasMinMax() &&
++            (!stats->HasDistinctCount() || stats->distinct_count() == 0)) {
++          return internal::OpenLegacyImpalaPageReader(
++              std::move(stream), col->num_values(), properties_, always_compressed);
++        }
++      }
+       return PageReader::Open(stream, col->num_values(), col->compression(), properties_,
+                               always_compressed);
+     }
