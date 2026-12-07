@@ -1157,6 +1157,32 @@ TEST_F(FileReaderTest, TestGetNext) {
     ASSERT_TRUE(status.is_end_of_file());
 }
 
+TEST_F(FileReaderTest, LegacyImpalaEmptyZstdDictionary) {
+    // Synthetic file: only the first row group's empty dictionary has a 64-byte invalid payload.
+    const std::string path = "./be/test/formats/parquet/test_data/impala_empty_zstd_dictionary.parquet";
+    Utils::SlotDesc slots[] = {{"id", TYPE_INT_DESC}, {"field", TYPE_VARCHAR_DESC}, {""}};
+    auto reader = _create_file_reader(path);
+    ASSERT_OK(reader->init(_create_scan_context(slots, path)));
+    ASSERT_EQ(2, reader->row_group_size());
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(TYPE_INT_DESC, true), 0);
+    chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), 1);
+
+    ASSERT_OK(reader->get_next(&chunk));
+    ASSERT_EQ(2, chunk->num_rows());
+    EXPECT_EQ("[1, NULL]", chunk->debug_row(0));
+    EXPECT_EQ("[2, NULL]", chunk->debug_row(1));
+
+    chunk->reset();
+    ASSERT_OK(reader->get_next(&chunk));
+    ASSERT_EQ(2, chunk->num_rows());
+    EXPECT_EQ(3, chunk->get_column_by_index(0)->get(0).get_int32());
+    EXPECT_EQ(4, chunk->get_column_by_index(0)->get(1).get_int32());
+    EXPECT_EQ("X", chunk->get_column_by_index(1)->get(0).get_slice().to_string());
+    EXPECT_EQ("Y", chunk->get_column_by_index(1)->get(1).get_slice().to_string());
+    EXPECT_TRUE(reader->get_next(&chunk).is_end_of_file());
+}
+
 TEST_F(FileReaderTest, TestGetNextWithSkipID) {
     roaring64_bitmap_t* bitmap = roaring64_bitmap_create();
     roaring64_bitmap_add(bitmap, 1);

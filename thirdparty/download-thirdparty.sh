@@ -513,6 +513,11 @@ if [[ -d $TP_SOURCE_DIR/$ARROW_SOURCE ]] ; then
         patch -p1 < $TP_PATCH_DIR/arrow-19.0.1-flight-types-clang.patch
         touch $PATCHED_MARK
     fi
+    # Also update existing source trees on which the other Arrow patches have already run.
+    if [[ $ARROW_SOURCE == "arrow-apache-arrow-19.0.1" && ! -f ${PATCHED_MARK}-impala-empty-zstd ]]; then
+        patch -p1 < "$TP_PATCH_DIR/arrow-19.0.1-impala-empty-zstd-dictionary.patch" || exit 1
+        touch "${PATCHED_MARK}-impala-empty-zstd" || exit 1
+    fi
     cd -
     echo "Finished patching $ARROW_SOURCE"
 fi

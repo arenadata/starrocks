@@ -404,6 +404,29 @@ TEST_F(ParquetScannerTest, test_nullable_parquet_data) {
     validate(scanner, 36865, check);
 }
 
+TEST_F(ParquetScannerTest, LegacyImpalaEmptyZstdDictionary) {
+    // FILES() uses Arrow's Parquet reader, independently of the native Iceberg scanner.
+    const std::string path = "./be/test/formats/parquet/test_data/impala_empty_zstd_dictionary.parquet";
+    SlotTypeDescInfoArray slots;
+    slots.emplace_back("id", TypeDescriptor::from_logical_type(TYPE_INT), true);
+    slots.emplace_back("field", TypeDescriptor::create_varchar_type(16), true);
+    auto ranges = generate_ranges({path}, slots.size(), {});
+    auto* desc_tbl = DescTblHelper::generate_desc_tbl(_runtime_state, _obj_pool, {slots, {}});
+    auto scanner = create_parquet_scanner("UTC", desc_tbl, {}, ranges);
+
+    std::vector<int32_t> ids;
+    std::vector<std::string> values;
+    validate(scanner, 4, [&](const ChunkPtr& chunk) {
+        const auto& columns = chunk->columns();
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            ids.push_back(columns[0]->get(i).get_int32());
+            values.emplace_back(columns[1]->is_null(i) ? "NULL" : columns[1]->get(i).get_slice().to_string());
+        }
+    });
+    EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4}), ids);
+    EXPECT_EQ((std::vector<std::string>{"NULL", "NULL", "X", "Y"}), values);
+}
+
 TEST_F(ParquetScannerTest, test_issue_17693) {
     auto column_names = std::vector<std::string>{
             "issue_17693_c0",

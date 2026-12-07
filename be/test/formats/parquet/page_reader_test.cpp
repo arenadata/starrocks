@@ -80,7 +80,10 @@ TEST_F(ParquetPageReaderTest, Normal) {
 
     ColumnReaderOptions opts;
     opts.stats = &stats;
-    PageReader reader(&stream, 0, total_size, 30, opts, tparquet::CompressionCodec::ZSTD);
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.num_values = 30;
+    chunk.meta_data.codec = tparquet::CompressionCodec::ZSTD;
+    PageReader reader(&stream, 0, total_size, chunk, opts);
 
     // read page 1
     auto st = reader.next_header();
@@ -149,7 +152,10 @@ TEST_F(ParquetPageReaderTest, ExtraBytes) {
 
     ColumnReaderOptions opts;
     opts.stats = &stats;
-    PageReader reader(&stream, 0, total_size, 30, opts, tparquet::CompressionCodec::ZSTD);
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.num_values = 30;
+    chunk.meta_data.codec = tparquet::CompressionCodec::ZSTD;
+    PageReader reader(&stream, 0, total_size, chunk, opts);
 
     // read page 1
     auto st = reader.next_header();
@@ -166,6 +172,90 @@ TEST_F(ParquetPageReaderTest, ExtraBytes) {
     ASSERT_TRUE(reader.seek_to_offset(page_2_size).ok());
     st = reader.next_header();
     ASSERT_FALSE(st.ok());
+}
+
+TEST_F(ParquetPageReaderTest, LegacyImpalaDictionaryRequiresMatchingMetadata) {
+    tparquet::Statistics stats;
+    stats.__set_null_count(2);
+    tparquet::ColumnMetaData column;
+    column.num_values = 2;
+    column.codec = tparquet::CompressionCodec::ZSTD;
+    column.__set_statistics(stats);
+    tparquet::ColumnChunk chunk;
+    chunk.__set_meta_data(column);
+
+    tparquet::DictionaryPageHeader dict;
+    dict.encoding = tparquet::Encoding::PLAIN;
+    dict.num_values = 0;
+    tparquet::PageHeader page;
+    page.type = tparquet::PageType::DICTIONARY_PAGE;
+    page.compressed_page_size = 64;
+    page.uncompressed_page_size = 0;
+    page.__set_dictionary_page_header(dict);
+
+    auto read = [&](const std::string& writer) -> Status {
+        tparquet::FileMetaData metadata;
+        metadata.__set_created_by(writer);
+        metadata.schema.resize(2);
+        metadata.schema[0].__set_num_children(1);
+        metadata.schema[1].__set_name("field");
+        metadata.schema[1].__set_type(tparquet::Type::BYTE_ARRAY);
+        metadata.schema[1].__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+        FileMetaData file_metadata;
+        RETURN_IF_ERROR(file_metadata.init(metadata, true));
+
+        ThriftSerializer ser(true, 100);
+        uint32_t len = 0;
+        uint8_t* header = nullptr;
+        RETURN_IF_ERROR(ser.serialize(&page, &len, &header));
+        std::string buffer(reinterpret_cast<char*>(header), len);
+        buffer.append(page.compressed_page_size, '\0');
+        const size_t size = buffer.size();
+        io::StringInputStream stream(std::move(buffer));
+        HdfsScanStats counters;
+        ColumnReaderOptions opts;
+        opts.stats = &counters;
+        opts.file_meta_data = &file_metadata;
+        PageReader reader(&stream, 0, size, chunk, opts);
+        RETURN_IF_ERROR(reader.next_header());
+        return reader.read_and_decompress_page_data().status();
+    };
+
+    const std::string impala = "impala version 4.5.0 (build abc)";
+    ASSERT_TRUE(read(impala).ok());
+    EXPECT_TRUE(read("parquet-cpp-arrow version 19.0.1").is_invalid_argument());
+    EXPECT_TRUE(read("").is_invalid_argument());
+    page.compressed_page_size = 63;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    page.compressed_page_size = 64;
+    page.uncompressed_page_size = 1;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    page.uncompressed_page_size = 0;
+    page.dictionary_page_header.num_values = 1;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    page.dictionary_page_header.num_values = 0;
+    page.type = tparquet::PageType::DATA_PAGE;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    page.type = tparquet::PageType::DICTIONARY_PAGE;
+    page.__set_crc(1);
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    page.__isset.crc = false;
+    chunk.__isset.crypto_metadata = true;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    chunk.__isset.crypto_metadata = false;
+    chunk.meta_data.statistics.null_count = 1;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    chunk.meta_data.statistics.__isset.null_count = false;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    chunk.meta_data.statistics = stats;
+    chunk.meta_data.statistics.__set_distinct_count(1);
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    chunk.meta_data.statistics = stats;
+    chunk.meta_data.statistics.__set_min_value("x");
+    EXPECT_TRUE(read(impala).is_invalid_argument());
+    chunk.meta_data.statistics = stats;
+    chunk.meta_data.__isset.statistics = false;
+    EXPECT_TRUE(read(impala).is_invalid_argument());
 }
 
 } // namespace starrocks::parquet
