@@ -40,7 +40,7 @@ under the License.
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>1.8</maven.compiler.source>
         <maven.compiler.target>1.8</maven.compiler.target>
-        <hadoop.version>3.4.3.3-4.5.0-1</hadoop.version>
+        <hadoop.version>3.4.3.3-4.5.0-2</hadoop.version>
         <guava.version>33.5.0-jre</guava.version>
         <zookeeper.version>3.9.5.3-4.5.0-2</zookeeper.version>
         <protobuf.version>3.25.9</protobuf.version>
@@ -52,7 +52,7 @@ under the License.
         <avro.version>1.11.5</avro.version>
         <jetty.version>9.4.58.v20250814</jetty.version>
         <io.netty.version>4.1.133.Final</io.netty.version>
-        <aws-v2-sdk.version>2.42.1</aws-v2-sdk.version>
+        <aws-v2-sdk.version>2.54.12</aws-v2-sdk.version>
         <bouncycastle.version>1.84</bouncycastle.version>
     </properties>
 
@@ -176,7 +176,7 @@ under the License.
             <dependency>
                 <groupId>commons-io</groupId>
                 <artifactId>commons-io</artifactId>
-                <version>2.14.0</version>
+                <version>2.22.0</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/commons-lang/commons-lang -->
@@ -190,7 +190,7 @@ under the License.
             <dependency>
                 <groupId>org.apache.commons</groupId>
                 <artifactId>commons-lang3</artifactId>
-                <version>3.3.2</version>
+                <version>3.20.0</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/commons-logging/commons-logging -->
@@ -459,6 +459,18 @@ under the License.
                 <groupId>com.ksyun.kmr</groupId>
                 <artifactId>hadoop-ks3</artifactId>
                 <version>3.1.1-1.1.2</version>
+            </dependency>
+
+            <!-- The AWS SDK's Apache 5 client requires the client5 TLS API. -->
+            <dependency>
+                <groupId>org.apache.httpcomponents.client5</groupId>
+                <artifactId>httpclient5</artifactId>
+                <version>5.6.4</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.httpcomponents.core5</groupId>
+                <artifactId>httpcore5</artifactId>
+                <version>5.4.3</version>
             </dependency>
 
             <dependency>

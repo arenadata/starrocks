@@ -470,10 +470,10 @@ LIBDIVIDE_NAME="libdivide-v5.2.0.tar.gz"
 LIBDIVIDE_SOURCE="libdivide-v5.2.0"
 LIBDIVIDE_MD5SUM="4ba77777192c295d6de2b86d88f3239a"
 
-HADOOPSRC_DOWNLOAD="https://github.com/arenadata/hadoop/archive/refs/tags/v3.4.3.3-4.5.0-0.tar.gz"
-HADOOPSRC_NAME="hadoop-3.4.3.3-4.5.0-0.tar.gz"
-HADOOPSRC_SOURCE="hadoop-3.4.3.3-4.5.0-0"
-HADOOPSRC_MD5SUM="3575877728e09a74135c57a614660f46"
+HADOOPSRC_DOWNLOAD="https://github.com/arenadata/hadoop/archive/refs/tags/v3.4.3.3-4.5.0-2.tar.gz"
+HADOOPSRC_NAME="hadoop-3.4.3.3-4.5.0-2.tar.gz"
+HADOOPSRC_SOURCE="hadoop-3.4.3.3-4.5.0-2"
+HADOOPSRC_MD5SUM="967e867a3acbe7b854b0f5c768283e21"
 
 # all thirdparties which need to be downloaded is set in array TP_ARCHIVES
 TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSON SIMDJSON SNAPPY GPERFTOOLS ZLIB LZ4 BZIP CURL \
