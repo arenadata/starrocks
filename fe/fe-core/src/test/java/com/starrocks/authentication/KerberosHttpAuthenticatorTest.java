@@ -430,6 +430,23 @@ public class KerberosHttpAuthenticatorTest {
         createUser("create user alice identified with kerberos");
         srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
         Assertions.assertEquals("alice", authenticate("/system?doAs=alice").getUser());
+        // a gateway that removes doAs names the user it authenticated the hadoop way
+        Assertions.assertEquals("alice", authenticate("/system?user.name=alice").getUser());
+    }
+
+    @Test
+    public void testDuplicatedDoAsIsRefused() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        createUser("create user alice identified with kerberos");
+        createUser("create user root2 identified with kerberos");
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        // the first value is the client's when a proxy appends its own: neither of them is taken
+        for (String uri : List.of("/system?doAs=root2&doAs=alice", "/system?doAs=alice&doAs=root2",
+                "/system?user.name=root2&user.name=alice")) {
+            KerberosHttpAuthenticator.ProxyDeniedException e = Assertions.assertThrows(
+                    KerberosHttpAuthenticator.ProxyDeniedException.class, () -> authenticate(uri));
+            Assertions.assertTrue(e.getMessage().contains("more than one"), e.getMessage());
+        }
     }
 
     @Test
@@ -452,6 +469,11 @@ public class KerberosHttpAuthenticatorTest {
                 () -> authenticate("/system?doAs=bob"));
         Assertions.assertTrue(e.getMessage().contains("alice@EXAMPLE.COM") && e.getMessage().contains("bob"),
                 e.getMessage());
+        // the message names the parameter the request carried, not the one it did not
+        KerberosHttpAuthenticator.ProxyDeniedException byUserName = Assertions.assertThrows(
+                KerberosHttpAuthenticator.ProxyDeniedException.class,
+                () -> authenticate("/system?user.name=bob"));
+        Assertions.assertTrue(byUserName.getMessage().contains("user.name=bob"), byUserName.getMessage());
     }
 
     @Test
@@ -468,6 +490,9 @@ public class KerberosHttpAuthenticatorTest {
         Assertions.assertEquals("", KerberosHttpAuthenticator.doAsUser(plainRequest("/system")));
         Assertions.assertEquals("", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?doAs=%20")));
         Assertions.assertEquals("al ice", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?doAs=al%20ice")));
+        Assertions.assertEquals("", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?user.name=%20")));
+        Assertions.assertEquals("alice", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?user.name=alice")));
+        Assertions.assertEquals("bob", KerberosHttpAuthenticator.doAsUser(plainRequest("/system?doAs=bob&user.name=alice")));
     }
 
     @Test

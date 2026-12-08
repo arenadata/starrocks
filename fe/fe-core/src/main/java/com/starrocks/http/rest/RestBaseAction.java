@@ -120,7 +120,7 @@ public class RestBaseAction extends BaseAction {
             writeNegotiateContinuation(request, response, e);
         } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
             LOG.warn("failed to process url: {}", url, e);
-            // echoes the requested doAs, so it must not be rendered as HTML
+            // echoes the requested user, so it must not be rendered as HTML
             response.setContentType(JSON_CONTENT_TYPE);
             response.appendContent(new RestBaseResult(e.getMessage()).toJson());
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);

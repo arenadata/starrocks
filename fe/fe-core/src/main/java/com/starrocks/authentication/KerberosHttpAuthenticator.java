@@ -44,6 +44,10 @@ public final class KerberosHttpAuthenticator {
     private static final Logger LOG = LogManager.getLogger(KerberosHttpAuthenticator.class);
 
     private static final String NEGOTIATE_SCHEME = "Negotiate";
+    private static final String DO_AS_PARAMETER = "doAs";
+    /** The user of a request as a gateway that removed its {@code doAs} asserts it, as Knox does. */
+    private static final String GATEWAY_USER_PARAMETER = "user.name";
+    private static final List<String> IMPERSONATION_PARAMETERS = List.of(DO_AS_PARAMETER, GATEWAY_USER_PARAMETER);
     private static final String BASIC_CHALLENGE = "Basic realm=\"\"";
     private static final List<String> BASIC_CHALLENGES = List.of(BASIC_CHALLENGE);
     private static final List<String> NEGOTIATE_CHALLENGES = List.of(NEGOTIATE_SCHEME, BASIC_CHALLENGE);
@@ -107,9 +111,40 @@ public final class KerberosHttpAuthenticator {
         return isNegotiate(request) && negotiateTokenOf(request).isEmpty();
     }
 
-    /** The user a request asks to act for with {@code doAs}, or empty when it names none. */
+    /**
+     * The user a request asks to act for: with {@code doAs}, or else with {@code user.name} as a
+     * gateway that removed the {@code doAs} of the client asserts the user it authenticated.
+     * Empty when the request names none.
+     */
     public static String doAsUser(BaseRequest request) {
-        return Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
+        for (String parameter : IMPERSONATION_PARAMETERS) {
+            String user = Strings.nullToEmpty(request.getSingleParameter(parameter)).trim();
+            if (!user.isEmpty()) {
+                return user;
+            }
+        }
+        return "";
+    }
+
+    /** The parameter that names the user to act for: {@code doAs}, or else {@code user.name}. */
+    private static String impersonationParameter(BaseRequest request) {
+        for (String parameter : IMPERSONATION_PARAMETERS) {
+            if (!Strings.nullToEmpty(request.getSingleParameter(parameter)).trim().isEmpty()) {
+                return parameter;
+            }
+        }
+        return DO_AS_PARAMETER;
+    }
+
+    /** True when the request names the user to act for more than once with one parameter. */
+    private static boolean namesSeveralUsers(BaseRequest request) {
+        for (String parameter : IMPERSONATION_PARAMETERS) {
+            List<String> values = request.getArrayParameter(parameter);
+            if (values != null && values.size() > 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -139,7 +174,8 @@ public final class KerberosHttpAuthenticator {
 
     /**
      * Authenticates the request by its Negotiate token; any failure is an {@link AccessDeniedException}.
-     * A request with {@code doAs} is answered as that user, once the principal is a listed proxy.
+     * A request that names a user with {@code doAs} or {@code user.name} is answered as that user,
+     * once the principal is a listed proxy.
      */
     public static Result authenticate(BaseRequest request) throws AccessDeniedException {
         byte[] token = negotiateToken(request);
@@ -159,12 +195,20 @@ public final class KerberosHttpAuthenticator {
             throw new AccessDeniedException("kerberos handshake completed without a source principal");
         }
 
+        // a proxy that appends its own parameter to the one of the client: neither of them is taken
+        if (namesSeveralUsers(request)) {
+            LOG.warn("principal {} named the user to act for more than once, remote ip {}",
+                    sourcePrincipal, request.getHostString());
+            throw new ProxyDeniedException("more than one " + DO_AS_PARAMETER + " or " + GATEWAY_USER_PARAMETER
+                    + " parameter in the request");
+        }
+
         String doAs = doAsUser(request);
         if (!doAs.isEmpty() && !isProxy(sourcePrincipal)) {
             LOG.warn("principal {} is not allowed to act for user {}, remote ip {}",
                     sourcePrincipal, doAs, request.getHostString());
-            throw new ProxyDeniedException(
-                    sourcePrincipal + " is not allowed to act for other users (doAs=" + doAs + ")");
+            throw new ProxyDeniedException(sourcePrincipal + " is not allowed to act for other users ("
+                    + impersonationParameter(request) + "=" + doAs + ")");
         }
         String userName = doAs.isEmpty() ? shortName(sourcePrincipal) : doAs;
 
@@ -253,7 +297,7 @@ public final class KerberosHttpAuthenticator {
         return !isNegotiate(request) || KerberosLoginManager.isHttpPrincipalShared();
     }
 
-    /** The path of a request forwarded to another FE: it keeps the {@code doAs} of the original one. */
+    /** The path of a request forwarded to another FE: it keeps the user to act for of the original one. */
     public static String withDoAs(String queryPath, BaseRequest request) {
         String doAs = doAsUser(request);
         if (doAs.isEmpty()) {

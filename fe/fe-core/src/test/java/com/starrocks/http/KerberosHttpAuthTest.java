@@ -605,8 +605,22 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     @Test
+    public void testKnoxAssertedUserNameLogsInAsTargetUser() throws Exception {
+        // stock Knox removes doAs as a spoofing attempt and names the user it authenticated as user.name
+        HttpResult page = get("/?user.name=alice", knoxToken(), null);
+        Assertions.assertEquals(200, page.code(), page.body());
+        Assertions.assertTrue(page.headers().values("Set-Cookie").isEmpty(), page.headers().toString());
+
+        HttpResult sql = postSql(SQL_API + "?user.name=alice", knoxToken(), null);
+        Assertions.assertEquals(200, sql.code(), sql.body());
+        Assertions.assertTrue(sql.body().contains("alice"), sql.body());
+    }
+
+    @Test
     public void testDoAsWithoutProxyIs403() throws Exception {
         Config.http_kerberos_proxyusers = "";
+        // the name of a gateway-authenticated user counts only for a listed proxy
+        Assertions.assertEquals(403, get("/?user.name=alice", knoxToken(), null).code());
         HttpResult page = get("/?doAs=%3Cb%3Ealice%3C%2Fb%3E", knoxToken(), null);
         Assertions.assertEquals(403, page.code(), page.body());
         Assertions.assertTrue(page.body().contains("knox/localhost@EXAMPLE.COM") && page.body().contains("<b>alice</b>"),
@@ -636,6 +650,9 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     public void testDoAsIgnoredForBasic() throws Exception {
         HttpResult sql = postSql(SQL_API + "?doAs=alice", rootAuth, null);
         Assertions.assertTrue(sql.body().contains("root"), sql.body());
+
+        HttpResult byUserName = postSql(SQL_API + "?user.name=alice", rootAuth, null);
+        Assertions.assertTrue(byUserName.body().contains("root"), byUserName.body());
     }
 
     @Test

@@ -171,7 +171,7 @@ public class WebBaseAction extends BaseAction {
             return true;
         }
 
-        // A request that names a user by doAs is never served from a session: the session may belong
+        // A request that names a user to act for is never served from a session: the session may belong
         // to another user behind the same client, as with a gateway.
         if (KerberosHttpAuthenticator.doAsUser(request).isEmpty() && checkCookie(request, response)) {
             return true;
@@ -231,7 +231,7 @@ public class WebBaseAction extends BaseAction {
             writeNegotiateContinuation(request, response, e);
             return false;
         } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
-            // echoes the requested doAs, so it must not be rendered as HTML
+            // echoes the requested user, so it must not be rendered as HTML
             response.setContentType("text/plain; charset=UTF-8");
             response.appendContent(e.getMessage());
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
