@@ -207,10 +207,14 @@ public class WebBaseAction extends BaseAction {
                 }
             }
             request.setAuthorized(true);
-            SessionValue value = new SessionValue();
-            value.currentUser = currentUser;
-            value.groups = groups;
-            addSession(request, response, value);
+            // a gateway asks for a user for one request only: a session of that user could be reused without the gateway
+            if (KerberosHttpAuthenticator.doAsUser(request).isEmpty()) {
+                SessionValue value = new SessionValue();
+                value.currentUser = currentUser;
+                value.groups = groups;
+                addSession(request, response, value);
+            }
+
             ConnectContext ctx = new ConnectContext(null);
             ctx.setQualifiedUser(authInfo.fullUserName);
             ctx.setQueryId(UUIDUtil.genUUID());

@@ -3956,7 +3956,10 @@ public class Config extends ConfigBase {
     /**
      * Kerberos principals allowed to act on behalf of other users over HTTP through the `doAs`
      * query parameter, comma-separated. An entry without a realm equals the user part of the
-     * principal; an entry with a realm must equal the full principal.
+     * principal; an entry with a realm must equal the full principal. The user named by `doAs`
+     * must exist and be identified with kerberos; its host pattern is matched against the address
+     * of the client that sent the request to this FE, i.e. the gateway or the FE that forwarded it.
+     * Needs the HTTP Kerberos login, which is configured at startup.
      */
     @ConfField(mutable = true)
     public static String http_kerberos_proxyusers = "";

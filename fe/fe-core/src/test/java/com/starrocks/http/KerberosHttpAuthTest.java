@@ -547,7 +547,8 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     public void testKnoxDoAsLogsInAsTargetUser() throws Exception {
         HttpResult page = get("/?doAs=alice", knoxToken(), null);
         Assertions.assertEquals(200, page.code(), page.body());
-        Assertions.assertTrue(String.join(",", page.headers().values("Set-Cookie")).contains("STARROCKS_SESSION_ID="));
+        // a gateway speaks for a user for one request: it gets no session of that user to reuse
+        Assertions.assertTrue(page.headers().values("Set-Cookie").isEmpty(), page.headers().toString());
 
         HttpResult sql = postSql(SQL_API + "?doAs=alice", knoxToken(), null);
         Assertions.assertEquals(200, sql.code(), sql.body());
