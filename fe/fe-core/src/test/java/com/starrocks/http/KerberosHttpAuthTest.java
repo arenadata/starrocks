@@ -18,6 +18,7 @@ import com.starrocks.authentication.FileGroupProvider;
 import com.starrocks.authentication.KerberosTestClient;
 import com.starrocks.common.Config;
 import com.starrocks.common.security.KerberosLoginManager;
+import com.starrocks.http.rest.RestBaseAction;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.EditLog;
 import com.starrocks.qe.ConnectContext;
@@ -39,6 +40,11 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.apache.hadoop.minikdc.MiniKdc;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -62,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -319,6 +326,26 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         Assertions.assertTrue(value != null && value.startsWith(prefix), String.valueOf(value));
     }
 
+    /** The messages the logger of the class writes while the code runs. */
+    private static List<String> logMessagesOf(Class<?> loggerClass, Callable<Object> code) throws Exception {
+        List<String> messages = new ArrayList<>();
+        Logger logger = (Logger) LogManager.getLogger(loggerClass);
+        AbstractAppender appender = new AbstractAppender("captured", null, null, true, Property.EMPTY_ARRAY) {
+            @Override
+            public void append(LogEvent event) {
+                messages.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            code.call();
+        } finally {
+            logger.removeAppender(appender);
+        }
+        return messages;
+    }
+
     @Test
     public void testAnonymousGetsNegotiateChallenge() throws Exception {
         HttpResult result = get("/", null, null);
@@ -503,10 +530,32 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     @Test
-    public void testEmptyTokenGetsBasicChallenge() throws Exception {
-        HttpResult result = get("/", "Negotiate ", null);
-        Assertions.assertEquals(401, result.code());
-        Assertions.assertEquals(BASIC_CHALLENGE, challenges(result));
+    public void testBareNegotiateGetsTheNegotiateChallenge() throws Exception {
+        // the first move of a client that asks for the challenge before it gets a ticket, as the hadoop one
+        HttpResult probe = get("/", "Negotiate", null);
+        Assertions.assertEquals(401, probe.code());
+        Assertions.assertEquals(NEGOTIATE_CHALLENGE, challenges(probe));
+
+        HttpResult restProbe = get("/api/show_proc", "Negotiate", null);
+        Assertions.assertEquals(401, restProbe.code());
+        Assertions.assertEquals(NEGOTIATE_CHALLENGE, challenges(restProbe));
+
+        HttpResult malformed = get("/", "Negotiate %%%", null);
+        Assertions.assertEquals(401, malformed.code());
+        Assertions.assertEquals(BASIC_CHALLENGE, challenges(malformed));
+    }
+
+    @Test
+    public void testTicketlessNegotiateIsNotLoggedAsAFailure() throws Exception {
+        // a Negotiate client without a ticket asks for the challenge: the first move of its login, no failure
+        List<String> probeLog = logMessagesOf(RestBaseAction.class,
+                () -> get("/api/show_proc", "Negotiate", null));
+        Assertions.assertTrue(probeLog.isEmpty(), probeLog.toString());
+
+        // a token the server cannot take is a failure
+        List<String> malformedLog = logMessagesOf(RestBaseAction.class,
+                () -> get("/api/show_proc", "Negotiate %%%", null));
+        Assertions.assertFalse(malformedLog.isEmpty());
     }
 
     @Test

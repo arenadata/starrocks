@@ -195,12 +195,25 @@ public class KerberosHttpAuthenticatorTest {
     }
 
     @Test
-    public void testRejectsEmptyToken() {
-        for (String header : List.of("Negotiate ", "Negotiate   ", "Negotiate %%%")) {
+    public void testBareNegotiateAsksForTheTicket() {
+        for (String header : List.of("Negotiate", "Negotiate ", "Negotiate   ")) {
+            BaseRequest probe = negotiateRequest("/", header);
             AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
-                    () -> KerberosHttpAuthenticator.authenticate(negotiateRequest("/", header)));
-            Assertions.assertTrue(e.getMessage().contains("invalid negotiate token"), e.getMessage());
+                    () -> KerberosHttpAuthenticator.authenticate(probe));
+            Assertions.assertTrue(e.getMessage().contains("no kerberos ticket"), e.getMessage());
+            // a client such as the hadoop one starts by asking whether Negotiate is offered at all
+            Assertions.assertEquals(List.of("Negotiate", "Basic realm=\"\""),
+                    KerberosHttpAuthenticator.challengeFor(probe, true));
         }
+    }
+
+    @Test
+    public void testRejectsMalformedToken() {
+        BaseRequest malformed = negotiateRequest("/", "Negotiate %%%");
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> KerberosHttpAuthenticator.authenticate(malformed));
+        Assertions.assertTrue(e.getMessage().contains("invalid negotiate token"), e.getMessage());
+        Assertions.assertEquals(List.of("Basic realm=\"\""), KerberosHttpAuthenticator.challengeFor(malformed, true));
     }
 
     @Test
@@ -483,6 +496,8 @@ public class KerberosHttpAuthenticatorTest {
                 KerberosHttpAuthenticator.challengeFor(plainRequest("/"), true));
         Assertions.assertEquals(List.of("Basic realm=\"\""),
                 KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", TOKEN), true));
+        Assertions.assertEquals(List.of("Negotiate", "Basic realm=\"\""),
+                KerberosHttpAuthenticator.challengeFor(negotiateRequest("/", "Negotiate"), true));
         Assertions.assertEquals(List.of("Basic realm=\"\""),
                 KerberosHttpAuthenticator.challengeFor(plainRequest("/"), false));
     }

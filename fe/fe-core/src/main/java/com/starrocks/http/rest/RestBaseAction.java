@@ -125,7 +125,10 @@ public class RestBaseAction extends BaseAction {
             response.appendContent(new RestBaseResult(e.getMessage()).toJson());
             writeResponse(request, response, HttpResponseStatus.FORBIDDEN);
         } catch (AccessDeniedException accessDeniedException) {
-            LOG.warn("failed to process url: {}", url, accessDeniedException);
+            // a Negotiate client without a ticket asks for the challenge, the first move of its login
+            if (!(supportNegotiate() && KerberosHttpAuthenticator.isNegotiateProbe(request))) {
+                LOG.warn("failed to process url: {}", url, accessDeniedException);
+            }
             // the body may carry names of the request, so it is served as JSON
             response.setContentType(JSON_CONTENT_TYPE);
             response.updateHeaders(HttpHeaderNames.WWW_AUTHENTICATE.toString(),

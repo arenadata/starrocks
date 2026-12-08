@@ -99,6 +99,14 @@ public final class KerberosHttpAuthenticator {
         return schemeOf(request.getAuthorizationHeader()).equalsIgnoreCase(NEGOTIATE_SCHEME);
     }
 
+    /**
+     * True when the Negotiate header carries no token: the client asks whether the scheme is offered
+     * before it gets a ticket for it, as the Hadoop one does.
+     */
+    public static boolean isNegotiateProbe(BaseRequest request) {
+        return isNegotiate(request) && negotiateTokenOf(request).isEmpty();
+    }
+
     /** The user a request asks to act for with {@code doAs}, or empty when it names none. */
     public static String doAsUser(BaseRequest request) {
         return Strings.nullToEmpty(request.getSingleParameter("doAs")).trim();
@@ -107,11 +115,12 @@ public final class KerberosHttpAuthenticator {
     /**
      * Values of the WWW-Authenticate header of a 401, one field per scheme: clients take the scheme
      * from the first word of a field, so two schemes must not share one. Negotiate is offered to a
-     * request that has not tried it yet and is not repeated to one that failed with it.
+     * request that has not tried it with a token and is not repeated to one that failed with it;
+     * a bare {@code Authorization: Negotiate} only asks whether the scheme is offered (RFC 4559).
      */
     public static List<String> challengeFor(BaseRequest request, boolean negotiateAllowed) {
         boolean offerNegotiate = negotiateAllowed && KerberosLoginManager.isHttpSpnegoEnabled()
-                && !isNegotiate(request);
+                && !(isNegotiate(request) && !isNegotiateProbe(request));
         return offerNegotiate ? NEGOTIATE_CHALLENGES : BASIC_CHALLENGES;
     }
 
@@ -254,21 +263,28 @@ public final class KerberosHttpAuthenticator {
         return queryPath + separator + "doAs=" + URLEncoder.encode(doAs, StandardCharsets.UTF_8);
     }
 
-    /** The decoded token of a Negotiate header. */
+    /** The decoded token of a Negotiate header that carries one. */
     private static byte[] negotiateToken(BaseRequest request) throws AccessDeniedException {
-        String header = Strings.nullToEmpty(request.getAuthorizationHeader()).trim();
-        if (!schemeOf(header).equalsIgnoreCase(NEGOTIATE_SCHEME)) {
+        if (isNegotiateProbe(request)) {
+            throw new AccessDeniedException("no kerberos ticket in the negotiate header");
+        }
+        if (!isNegotiate(request)) {
             throw new AccessDeniedException("not a negotiate request");
         }
-        String token = header.substring(NEGOTIATE_SCHEME.length()).trim();
-        if (token.isEmpty()) {
-            throw new AccessDeniedException("invalid negotiate token");
-        }
         try {
-            return Base64.getDecoder().decode(token);
+            return Base64.getDecoder().decode(negotiateTokenOf(request));
         } catch (IllegalArgumentException e) {
             throw new AccessDeniedException("invalid negotiate token");
         }
+    }
+
+    /** The text after the scheme word of a Negotiate header, empty for any other header. */
+    private static String negotiateTokenOf(BaseRequest request) {
+        String header = Strings.nullToEmpty(request.getAuthorizationHeader()).trim();
+        if (!schemeOf(header).equalsIgnoreCase(NEGOTIATE_SCHEME)) {
+            return "";
+        }
+        return header.substring(NEGOTIATE_SCHEME.length()).trim();
     }
 
     private static String schemeOf(String header) {
