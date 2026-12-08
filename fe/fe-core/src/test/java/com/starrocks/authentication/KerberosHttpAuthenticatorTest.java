@@ -14,6 +14,7 @@
 
 package com.starrocks.authentication;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.Config;
 import com.starrocks.common.security.KerberosLoginManager;
@@ -40,6 +41,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyShort;
@@ -58,6 +62,9 @@ public class KerberosHttpAuthenticatorTest {
     private static AuthenticationException tokenFailure;
     private static int contextsCreated;
     private static int contextsClosed;
+    // read by the accept fake: when set, the next handshake waits for the latch; counted down when it does
+    private static final AtomicReference<CountDownLatch> HANDSHAKE_GATE = new AtomicReference<>();
+    private static CountDownLatch handshakeWaiting;
     private static final List<byte[]> ACCEPTED_TOKENS = new ArrayList<>();
 
     private String savedProxyUsers;
@@ -72,6 +79,8 @@ public class KerberosHttpAuthenticatorTest {
         tokenFailure = null;
         contextsCreated = 0;
         contextsClosed = 0;
+        HANDSHAKE_GATE.set(null);
+        handshakeWaiting = null;
         ACCEPTED_TOKENS.clear();
         savedProxyUsers = Config.http_kerberos_proxyusers;
         Config.http_kerberos_proxyusers = "";
@@ -106,6 +115,11 @@ public class KerberosHttpAuthenticatorTest {
 
             @Mock
             public GssAcceptor.GssAcceptResult accept(byte[] token) throws AuthenticationException {
+                CountDownLatch gate = HANDSHAKE_GATE.getAndSet(null);
+                if (gate != null) {
+                    handshakeWaiting.countDown();
+                    Uninterruptibles.awaitUninterruptibly(gate);
+                }
                 if (tokenFailure != null) {
                     throw tokenFailure;
                 }
@@ -130,6 +144,7 @@ public class KerberosHttpAuthenticatorTest {
     @AfterEach
     public void tearDown() {
         Config.http_kerberos_proxyusers = savedProxyUsers;
+        KerberosHttpAuthenticator.resetForTest();
     }
 
     private static void createUser(String sql) throws Exception {
@@ -345,6 +360,40 @@ public class KerberosHttpAuthenticatorTest {
         // the account the principal is pinned to still takes it
         srcPrincipal = "b@EXAMPLE.COM";
         Assertions.assertEquals("127.0.0.1", authenticate("/").getHost());
+    }
+
+    @Test
+    public void testReplacedPendingHandshakeIsClosed() throws Exception {
+        createUser("create user alice identified with kerberos");
+        established = false;
+        CountDownLatch gate = new CountDownLatch(1);
+        handshakeWaiting = new CountDownLatch(1);
+        HANDSHAKE_GATE.set(gate);
+        int created = contextsCreated;
+        int closed = contextsClosed;
+
+        // the first request of the client waits inside its unfinished handshake...
+        AtomicReference<Throwable> firstFailed = new AtomicReference<>();
+        Thread first = new Thread(() -> {
+            try {
+                Assertions.assertThrows(KerberosHttpAuthenticator.ContinueNegotiate.class, () -> authenticate("/"));
+            } catch (Throwable t) {
+                firstFailed.set(t);
+            }
+        });
+        first.start();
+        Assertions.assertTrue(handshakeWaiting.await(10, TimeUnit.SECONDS));
+
+        // ...while a second request of the same client leaves its own handshake waiting
+        Assertions.assertThrows(KerberosHttpAuthenticator.ContinueNegotiate.class, () -> authenticate("/"));
+
+        // the first one replaces it: the replaced handshake is closed, not left behind
+        gate.countDown();
+        first.join(10_000);
+        Assertions.assertNull(firstFailed.get());
+        Assertions.assertFalse(first.isAlive());
+        Assertions.assertEquals(created + 2, contextsCreated);
+        Assertions.assertEquals(closed + 1, contextsClosed);
     }
 
     @Test

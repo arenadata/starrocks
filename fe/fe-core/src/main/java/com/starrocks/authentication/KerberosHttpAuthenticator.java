@@ -17,6 +17,7 @@ package com.starrocks.authentication;
 import com.google.common.base.Strings;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalCause;
 import com.google.common.cache.RemovalListener;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.security.KerberosLoginManager;
@@ -58,7 +59,8 @@ public final class KerberosHttpAuthenticator {
             .maximumSize(PENDING_HANDSHAKES_MAX)
             .expireAfterWrite(PENDING_HANDSHAKE_SECONDS, TimeUnit.SECONDS)
             .removalListener((RemovalListener<String, GssAcceptor>) notification -> {
-                if (notification.wasEvicted()) {
+                // whatever leaves the cache without its client is dropped; an explicit removal hands it over
+                if (notification.getCause() != RemovalCause.EXPLICIT) {
                     notification.getValue().close();
                 }
             })
@@ -174,11 +176,9 @@ public final class KerberosHttpAuthenticator {
      */
     private static GssAcceptor.GssAcceptResult acceptToken(byte[] token, String client)
             throws AuthenticationException, AccessDeniedException {
-        // taken out of the cache, so it is disposed here and not by an eviction
-        GssAcceptor pending = PENDING_HANDSHAKES.getIfPresent(client);
-        if (pending != null) {
-            PENDING_HANDSHAKES.invalidate(client);
-        }
+        // taken out of the cache in one step, so concurrent requests of one client never share it;
+        // it is disposed here and not by a removal
+        GssAcceptor pending = PENDING_HANDSHAKES.asMap().remove(client);
 
         GssAcceptor acceptor;
         if (pending != null && isContinuation(token)) {
@@ -212,6 +212,12 @@ public final class KerberosHttpAuthenticator {
     /** True for a NegTokenResp of SPNEGO, the token that answers an earlier one; no first token starts so. */
     private static boolean isContinuation(byte[] token) {
         return token.length > 0 && (token[0] == (byte) 0xA1 || token[0] == 0x61);
+    }
+
+    /** Test-only: closes and forgets the handshakes that wait for their clients. */
+    static void resetForTest() {
+        PENDING_HANDSHAKES.asMap().values().forEach(GssAcceptor::close);
+        PENDING_HANDSHAKES.invalidateAll();
     }
 
     /**

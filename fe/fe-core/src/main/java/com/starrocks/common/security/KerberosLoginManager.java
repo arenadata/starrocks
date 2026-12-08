@@ -280,6 +280,7 @@ public class KerberosLoginManager {
             HttpLogin fresh = HttpLogin.perform(current.principal, current.keytabPath);
             GSSCredential credential = fresh.newAcceptorCredential();
             httpLogin = fresh;
+            // the replaced credential is not disposed: handshakes in flight still accept with it
             httpAcceptorCredential = credential;
             LOG.info("HTTP Kerberos login refreshed from the changed keytab: {}", current.keytabPath);
         } catch (InvalidConfException | AuthenticationException e) {
