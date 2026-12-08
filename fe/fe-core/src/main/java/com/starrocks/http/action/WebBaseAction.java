@@ -211,7 +211,6 @@ public class WebBaseAction extends BaseAction {
             value.currentUser = currentUser;
             value.groups = groups;
             addSession(request, response, value);
-
             ConnectContext ctx = new ConnectContext(null);
             ctx.setQualifiedUser(authInfo.fullUserName);
             ctx.setQueryId(UUIDUtil.genUUID());
@@ -257,6 +256,8 @@ public class WebBaseAction extends BaseAction {
                 try {
                     ConnectContext context = new ConnectContext();
                     context.setCurrentUserIdentity(sessionValue.currentUser);
+                    // a role bound to a group only counts for a context carrying the group
+                    context.setGroups(sessionValue.groups);
                     context.setCurrentRoleIds(sessionValue.currentUser, sessionValue.groups);
                     Authorizer.checkSystemAction(context, PrivilegeType.NODE);
                 } catch (AccessDeniedException e) {
@@ -277,6 +278,7 @@ public class WebBaseAction extends BaseAction {
                 ctx.setRemoteIP(request.getHostString());
                 ctx.setCurrentUserIdentity(sessionValue.currentUser);
                 ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+                ctx.setGroups(sessionValue.groups);
                 ctx.setCurrentRoleIds(sessionValue.currentUser, sessionValue.groups);
 
                 ctx.setThreadLocalInfo();

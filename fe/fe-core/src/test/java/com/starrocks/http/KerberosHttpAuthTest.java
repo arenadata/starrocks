@@ -478,6 +478,24 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     @Test
+    public void testCookieKeepsTheRolesOfTheUsersGroups() throws Exception {
+        String[] savedGroupProvider = bobIsInGroupEng();
+        try {
+            executeAsRoot("grant cluster_admin to external group eng");
+            HttpResult page = get("/", "Negotiate " + client("bob").firstTokenBase64(), null);
+            Assertions.assertEquals(200, page.code(), page.body());
+            String cookie = sessionCookie(page);
+
+            // the session was granted with the group: a page needs NODE, which bob has through it
+            HttpResult byCookie = get("/", null, cookie);
+            Assertions.assertEquals(200, byCookie.code(), byCookie.body());
+            Assertions.assertNull(byCookie.headers().get("WWW-Authenticate"));
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
+    }
+
+    @Test
     public void testInvalidTokenGetsBasicChallenge() throws Exception {
         HttpResult result = get("/", "Negotiate " + Base64.getEncoder().encodeToString(new byte[32]), null);
         Assertions.assertEquals(401, result.code());
