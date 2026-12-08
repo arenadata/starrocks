@@ -274,13 +274,13 @@ public final class KerberosHttpAuthenticator {
     /**
      * The kerberos account of a principal: the account named by its user part when that matches the
      * principal, or else the account pinned to the principal with AS. A principal pinned to several
-     * users maps to none of them.
+     * users maps to none of them, and a user name that resolves to another account of that user
+     * does not take the principal.
      */
     private static Map.Entry<UserIdentity, UserAuthenticationInfo> accountForPrincipal(String principal,
             BaseRequest request) throws AccessDeniedException {
         Map.Entry<UserIdentity, UserAuthenticationInfo> account = resolveAccount(shortName(principal), request);
-        if (account != null && KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
-                account.getValue().getAuthString(), principal)) {
+        if (account != null && isBoundTo(account, principal)) {
             return account;
         }
 
@@ -290,7 +290,17 @@ public final class KerberosHttpAuthenticator {
             throw new AccessDeniedException(
                     "principal " + principal + " is pinned to several StarRocks users " + pinnedUsers);
         }
-        return pinnedUsers.isEmpty() ? null : resolveAccount(pinnedUsers.iterator().next(), request);
+        if (pinnedUsers.isEmpty()) {
+            return null;
+        }
+        account = resolveAccount(pinnedUsers.iterator().next(), request);
+        return account != null && isBoundTo(account, principal) ? account : null;
+    }
+
+    /** True when the account is the one the principal belongs to: by its name, or by the AS it is pinned with. */
+    private static boolean isBoundTo(Map.Entry<UserIdentity, UserAuthenticationInfo> account, String principal) {
+        return KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
+                account.getValue().getAuthString(), principal);
     }
 
     /**

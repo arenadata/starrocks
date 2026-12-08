@@ -334,6 +334,20 @@ public class KerberosHttpAuthenticatorTest {
     }
 
     @Test
+    public void testPinnedPrincipalDoesNotReachAnotherAccountOfItsUser() throws Exception {
+        // from 127.0.0.1 the name u resolves to the account pinned to b
+        createUser("create user u@'%' identified with kerberos as 'a@EXAMPLE.COM'");
+        createUser("create user u@'127.0.0.1' identified with kerberos as 'b@EXAMPLE.COM'");
+        srcPrincipal = "a@EXAMPLE.COM";
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+        Assertions.assertTrue(e.getMessage().contains("a@EXAMPLE.COM"), e.getMessage());
+
+        // the account the principal is pinned to still takes it
+        srcPrincipal = "b@EXAMPLE.COM";
+        Assertions.assertEquals("127.0.0.1", authenticate("/").getHost());
+    }
+
+    @Test
     public void testProxyEntryWithoutRealmMatchesUserPart() {
         Config.http_kerberos_proxyusers = "knox";
         Assertions.assertTrue(KerberosHttpAuthenticator.isProxy("knox/gw.example.com@EXAMPLE.COM"));
