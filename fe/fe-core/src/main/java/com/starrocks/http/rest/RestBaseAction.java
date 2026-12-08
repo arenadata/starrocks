@@ -187,6 +187,7 @@ public class RestBaseAction extends BaseAction {
         // Change user for ConnectContext if necessary
         UserIdentity prevUserIdentity = ctx.getCurrentUserIdentity();
         Set<Long> prevRoleIds = ctx.getCurrentRoleIds();
+        Set<String> prevGroups = ctx.getGroups();
         String prevUserName = ctx.getQualifiedUser();
 
         ctx.setCurrentUserIdentity(currentUser);
@@ -194,6 +195,9 @@ public class RestBaseAction extends BaseAction {
         if (negotiated != null) {
             // the groups of the user and the roles bound to them, as the mysql login has them
             AuthenticationHandler.setGroupsAndRoles(ctx, currentUser);
+        } else {
+            // the context lives as long as the channel: the groups of an earlier user of it must not count
+            ctx.setGroups(Set.of());
         }
         ctx.setQualifiedUser(authInfo.fullUserName);
 
@@ -203,6 +207,7 @@ public class RestBaseAction extends BaseAction {
             if (!userChangeRes.first) {
                 ctx.setCurrentUserIdentity(prevUserIdentity);
                 ctx.setCurrentRoleIds(prevRoleIds);
+                ctx.setGroups(prevGroups);
                 ctx.setQualifiedUser(prevUserName);
                 throw new StarRocksHttpException(SERVICE_UNAVAILABLE, userChangeRes.second);
             }

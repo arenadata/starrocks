@@ -30,7 +30,11 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
+import okhttp3.Call;
+import okhttp3.Connection;
+import okhttp3.EventListener;
 import okhttp3.Headers;
+import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -51,6 +55,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -174,9 +179,13 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
 
     private HttpResult postSql(String pathAndQuery, String authorization, String cookie, String query)
             throws IOException {
-        return send(request(pathAndQuery, authorization, cookie)
+        return send(networkClient, sqlRequest(pathAndQuery, authorization, cookie, query).build());
+    }
+
+    private static Request.Builder sqlRequest(String pathAndQuery, String authorization, String cookie, String query) {
+        return request(pathAndQuery, authorization, cookie)
                 // runs on the FE alone, unlike a query that needs a query queue slot and backends
-                .post(RequestBody.create(JSON, "{\"query\":\"" + query + "\"}")).build());
+                .post(RequestBody.create(JSON, "{\"query\":\"" + query + "\"}"));
     }
 
     private HttpResult putStreamLoad(String authorization) throws IOException {
@@ -196,7 +205,11 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
     }
 
     private HttpResult send(Request okRequest) throws IOException {
-        try (Response response = networkClient.newCall(okRequest).execute()) {
+        return send(networkClient, okRequest);
+    }
+
+    private HttpResult send(OkHttpClient client, Request okRequest) throws IOException {
+        try (Response response = client.newCall(okRequest).execute()) {
             return new HttpResult(response.code(), Objects.requireNonNull(response.body()).string(), response.headers());
         }
     }
@@ -401,9 +414,8 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         Assertions.assertTrue(sql.body().contains("sr_alice"), sql.body());
     }
 
-    @Test
-    public void testRolesOfTheUsersGroupsApply() throws Exception {
-        // bob holds no role of his own: the admin role reaches him through a role bound to his group
+    /** Puts bob into the group eng through a file group provider; returns the provider setting to restore. */
+    private static String[] bobIsInGroupEng() throws Exception {
         new MockUp<FileGroupProvider>() {
             @Mock
             public InputStream getPath(String groupFileUrl) {
@@ -414,6 +426,13 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
                 .replayCreateGroupProvider("engroups", Map.of("type", "file", "group_file_url", "unused"));
         String[] savedGroupProvider = Config.group_provider;
         Config.group_provider = new String[] {"engroups"};
+        return savedGroupProvider;
+    }
+
+    @Test
+    public void testRolesOfTheUsersGroupsApply() throws Exception {
+        // bob holds no role of his own: the admin role reaches him through a role bound to his group
+        String[] savedGroupProvider = bobIsInGroupEng();
         try {
             executeAsRoot("grant cluster_admin to external group eng");
             // the page needs NODE, as does show broker
@@ -422,6 +441,37 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
             HttpResult sql = postSql(SQL_API, "Negotiate " + client("bob").firstTokenBase64(), null, "show broker");
             Assertions.assertEquals(200, sql.code(), sql.body());
             Assertions.assertFalse(sql.body().contains("\"status\":\"FAILED\""), sql.body());
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
+    }
+
+    @Test
+    public void testGroupsOfAPreviousUserDoNotReachTheNextOneOnTheConnection() throws Exception {
+        String[] savedGroupProvider = bobIsInGroupEng();
+        executeAsRoot("create user carol identified by 'pwd'");
+        executeAsRoot("grant cluster_admin to external group eng");
+        // the connection is identified by its local port: the requests below must share one
+        List<Integer> localPorts = new ArrayList<>();
+        OkHttpClient oneConnection = networkClient.newBuilder().eventListener(new EventListener() {
+            @Override
+            public void connectionAcquired(Call call, Connection connection) {
+                localPorts.add(connection.socket().getLocalPort());
+            }
+        }).build();
+        try {
+            HttpResult asBob = send(oneConnection,
+                    sqlRequest(SQL_API, "Negotiate " + client("bob").firstTokenBase64(), null, "show broker").build());
+            Assertions.assertEquals(200, asBob.code(), asBob.body());
+            Assertions.assertFalse(asBob.body().contains("\"status\":\"FAILED\""), asBob.body());
+
+            // another user of the same connection: bob's group must not count for her
+            String carolAuth = "Basic " + base64("carol:pwd".getBytes(StandardCharsets.UTF_8));
+            HttpResult asCarol = send(oneConnection, sqlRequest(SQL_API, carolAuth, null, "show broker").build());
+
+            Assertions.assertEquals(2, localPorts.size(), String.valueOf(localPorts));
+            Assertions.assertEquals(localPorts.get(0), localPorts.get(1), "the requests used two connections");
+            Assertions.assertTrue(asCarol.body().contains("\"status\":\"FAILED\""), asCarol.body());
         } finally {
             Config.group_provider = savedGroupProvider;
         }
