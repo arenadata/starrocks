@@ -74,8 +74,9 @@ public class UserProperty {
     @SerializedName(value = "s")
     private Map<String, String> sessionVariables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 
-    @SerializedName(value = "gp")
-    private List<String> groupProvider = List.of();
+    // null when the property is not set, so that Gson writes no field into the image
+    @SerializedName(value = "ugp")
+    private List<String> groupProvider;
 
     public void update(String userName, List<Pair<String, String>> properties) throws DdlException {
         AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
@@ -214,7 +215,7 @@ public class UserProperty {
     }
 
     public List<String> getGroupProvider() {
-        return groupProvider == null ? List.of() : groupProvider;
+        return groupProvider == null ? List.of() : List.copyOf(groupProvider);
     }
 
     // check the session variable
@@ -267,17 +268,12 @@ public class UserProperty {
 
     // check whether the group providers exist
     private void checkGroupProvider(String value) throws DdlException {
-        for (String part : value.split(",")) {
-            String name = part.trim();
-            if (name.isEmpty()) {
-                continue;
-            }
+        for (String name : parseGroupProvider(value)) {
             if (GlobalStateMgr.getCurrentState().getAuthenticationMgr().getGroupProvider(name) == null) {
                 throw new DdlException("group provider '" + name + "' does not exist");
             }
         }
     }
-
 
     public static List<Pair<String, String>> changeToPairList(Map<String, String> properties) {
         List<Pair<String, String>> list = Lists.newArrayList();
@@ -330,7 +326,12 @@ public class UserProperty {
     }
 
     private void setGroupProvider(String value) {
-        this.groupProvider = Arrays.stream(value.split(","))
+        List<String> names = parseGroupProvider(value);
+        this.groupProvider = names.isEmpty() ? null : names;
+    }
+
+    private static List<String> parseGroupProvider(String value) {
+        return Arrays.stream(value.split(","))
                 .map(String::trim)
                 .filter(name -> !name.isEmpty())
                 .collect(Collectors.toUnmodifiableList());

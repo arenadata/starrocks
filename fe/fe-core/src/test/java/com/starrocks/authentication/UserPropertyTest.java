@@ -524,8 +524,9 @@ public class UserPropertyTest {
         Assertions.assertEquals(List.of("corp_groups", "partner_groups"), userProperty.getGroupProvider());
 
         // an unknown provider is refused and the property keeps its value
-        Assertions.assertThrows(DdlException.class, () -> userProperty.update("root",
+        DdlException refused = Assertions.assertThrows(DdlException.class, () -> userProperty.update("root",
                 List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "CORP_GROUPS"))));
+        Assertions.assertEquals("group provider 'CORP_GROUPS' does not exist", refused.getMessage());
         Assertions.assertEquals(List.of("corp_groups", "partner_groups"), userProperty.getGroupProvider());
 
         // separators only, and the empty value: the property is not set
@@ -533,6 +534,7 @@ public class UserPropertyTest {
         Assertions.assertEquals(List.of(), userProperty.getGroupProvider());
         userProperty.update("root", List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "")));
         Assertions.assertEquals(List.of(), userProperty.getGroupProvider());
+        Assertions.assertFalse(GsonUtils.GSON.toJson(userProperty).contains("ugp"));
     }
 
     @Test
@@ -541,8 +543,21 @@ public class UserPropertyTest {
                 .fromJson("{\"m\":1024,\"d\":\"\",\"c\":\"default_catalog\"}", UserProperty.class);
         Assertions.assertEquals(List.of(), withoutField.getGroupProvider());
 
-        UserProperty withNull = GsonUtils.GSON.fromJson("{\"gp\":null}", UserProperty.class);
+        UserProperty withNull = GsonUtils.GSON.fromJson("{\"ugp\":null}", UserProperty.class);
         Assertions.assertEquals(List.of(), withNull.getGroupProvider());
+    }
+
+    @Test
+    public void testGroupProviderRoundTripsThroughTheImage() {
+        UserProperty written = new UserProperty();
+        written.updateForReplayJournal(List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "corp_groups")));
+        String json = GsonUtils.GSON.toJson(written);
+        Assertions.assertTrue(json.contains("\"ugp\":[\"corp_groups\"]"), json);
+        Assertions.assertEquals(List.of("corp_groups"),
+                GsonUtils.GSON.fromJson(json, UserProperty.class).getGroupProvider());
+
+        // an account without the property adds nothing to its image
+        Assertions.assertFalse(GsonUtils.GSON.toJson(new UserProperty()).contains("ugp"));
     }
 
     @Test
