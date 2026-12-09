@@ -21,6 +21,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.starrocks.sql.ast.UserIdentity;
 
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 // We simulate a simplified session here: only store user-name of clients who already logged in,
@@ -33,6 +34,8 @@ public final class HttpAuthManager {
 
     public static class SessionValue {
         public UserIdentity currentUser;
+        // of a kerberos login: the groups its roles were resolved with, empty for a password login
+        public Set<String> groups = Set.of();
     }
 
     // session_id => session value

@@ -70,11 +70,23 @@ public class HttpConnectContext extends ConnectContext {
     // right now only support json type
     private TResultSinkFormatType resultSinkFormatType;
 
+    // of a kerberos login: the token that completes the mutual authentication of the client, sent
+    // with the response head
+    private byte[] negotiateReply;
+
     public HttpConnectContext() {
         super();
         sendDate = false;
         registered = false;
         onlyOutputResultRaw = false;
+    }
+
+    public byte[] getNegotiateReply() {
+        return negotiateReply;
+    }
+
+    public void setNegotiateReply(byte[] negotiateReply) {
+        this.negotiateReply = negotiateReply;
     }
 
     public TResultSinkFormatType getResultSinkFormatType() {

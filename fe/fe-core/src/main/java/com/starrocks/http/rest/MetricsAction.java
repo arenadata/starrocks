@@ -36,6 +36,7 @@ package com.starrocks.http.rest;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.DdlException;
 import com.starrocks.http.ActionController;
@@ -137,7 +138,13 @@ public class MetricsAction extends RestBaseAction {
         }
 
         // parse request params
-        RequestParams requestParams = parseRequestParams(request);
+        RequestParams requestParams;
+        try {
+            requestParams = parseRequestParams(request, response);
+        } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
+            writeNegotiateContinuation(request, response, e);
+            return;
+        }
 
         response.setContentType("text/plain");
         response.getContent().append(MetricRepo.getMetric(visitor, requestParams));
@@ -155,7 +162,8 @@ public class MetricsAction extends RestBaseAction {
         return COLLECT_MODE_METRICS_MINIFIED.equalsIgnoreCase(collectMode);
     }
 
-    protected RequestParams parseRequestParams(BaseRequest request) {
+    protected RequestParams parseRequestParams(BaseRequest request, BaseResponse response)
+            throws KerberosHttpAuthenticator.ContinueNegotiate {
         String withTableMetrics = request.getSingleParameter(WITH_TABLE_METRICS_PARAM);
         String withMaterializedViewsMetrics = request.getSingleParameter(WITH_MATERIALIZED_VIEW_METRICS_PARAM);
         String withUserConnections = request.getSingleParameter(WITH_USER_CONNECTIONS_PARAM);
@@ -167,9 +175,12 @@ public class MetricsAction extends RestBaseAction {
         if (isCollectTableMetrics || isCollectMVMetrics || isCollectUserConnMetrics) {
             UserIdentity currentUser = null;
             try {
-                ActionAuthorizationInfo authInfo = getAuthorizationInfo(request);
-                currentUser = checkPassword(authInfo);
+                KerberosHttpAuthenticator.Result negotiated = authenticateNegotiate(request, response);
+                currentUser = negotiated != null ? negotiated.user() : checkPassword(getAuthorizationInfo(request));
                 checkUserOwnsAdminRole(currentUser);
+            } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
+                // the client has to answer before the metrics can be decided
+                throw e;
             } catch (AccessDeniedException e) {
                 // disable Table related metrics collection due to AccessDenied
                 isCollectTableMetrics = false;

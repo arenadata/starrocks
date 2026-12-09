@@ -211,6 +211,30 @@ public class AuthenticationMgr {
         }
     }
 
+    /**
+     * Names of the users whose kerberos account is pinned to the principal ({@code IDENTIFIED WITH
+     * kerberos AS 'principal'}) and accepts logins from the remote host.
+     */
+    public Set<String> getUsersPinnedToPrincipal(String principal, String remoteHost) {
+        Set<String> users = new HashSet<>();
+        try {
+            readLock();
+            for (Map.Entry<UserIdentity, UserAuthenticationInfo> entry : userToAuthenticationInfo.entrySet()) {
+                UserAuthenticationInfo info = entry.getValue();
+                if (!AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(info.getAuthPlugin())
+                        || info.getAuthString() == null || info.getAuthString().isEmpty()
+                        || !principal.equals(info.getAuthString())
+                        || !match(entry.getKey().getUser(), remoteHost, entry.getKey().isDomain(), info)) {
+                    continue;
+                }
+                users.add(entry.getKey().getUser());
+            }
+            return users;
+        } finally {
+            readUnlock();
+        }
+    }
+
     public void createUser(CreateUserStmt stmt) throws DdlException {
         UserIdentity userIdentity = stmt.getUserIdentity();
         UserAuthenticationInfo info = stmt.getAuthenticationInfo();

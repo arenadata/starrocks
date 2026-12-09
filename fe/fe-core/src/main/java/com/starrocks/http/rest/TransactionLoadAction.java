@@ -128,6 +128,12 @@ public class TransactionLoadAction extends RestBaseAction {
         initMetrics();
     }
 
+    // the load is redirected to a backend, which only authenticates with Basic
+    @Override
+    public boolean supportNegotiate() {
+        return false;
+    }
+
     @VisibleForTesting
     public TransactionLoadCoordinatorMgr getCoordinatorMgr() {
         return coordinatorMgr;
