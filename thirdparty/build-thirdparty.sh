@@ -396,8 +396,8 @@ build_thrift() {
     --prefix=$TP_INSTALL_DIR --docdir=$TP_INSTALL_DIR/doc --enable-static --disable-shared --disable-tests \
     --disable-tutorial --without-qt4 --without-qt5 --without-csharp --without-erlang --without-nodejs \
     --without-lua --without-perl --without-php --without-php_extension --without-dart --without-ruby \
-    --without-haskell --without-go --without-haxe --without-d --without-python -without-java -without-rs \
-    --without-swift --without-netstd --with-cpp \
+    --without-haskell --without-go --without-haxe --without-d --without-python --without-java --without-rs \
+    --without-swift --without-netstd --without-kotlin --with-cpp \
     --with-libevent=$TP_INSTALL_DIR --with-boost=$TP_INSTALL_DIR --with-openssl=$TP_INSTALL_DIR
 
     if [ -f compiler/cpp/thrifty.hh ];then
@@ -871,6 +871,8 @@ build_arrow() {
     export ARROW_ZLIB_URL=${TP_SOURCE_DIR}/${ZLIB_NAME}
     export ARROW_FLATBUFFERS_URL=${TP_SOURCE_DIR}/${FLATBUFFERS_NAME}
     export ARROW_ZSTD_URL=${TP_SOURCE_DIR}/${ZSTD_NAME}
+    # arrow vendors its own thrift 0.20.0; dlcdn dropped it, use the apache archive
+    export ARROW_THRIFT_URL="https://archive.apache.org/dist/thrift/0.20.0/thrift-0.20.0.tar.gz"
     export LDFLAGS="-L${TP_LIB_DIR} -static-libstdc++ -static-libgcc"
     if [[ "$THIRD_PARTY_BUILD_WITH_AVX2" == "OFF" ]] ; then
         # https://github.com/apache/arrow/blob/main/cpp/cmake_modules/DefineOptions.cmake#L179
@@ -1243,6 +1245,9 @@ build_opentelemetry() {
     check_if_source_exist $OPENTELEMETRY_SOURCE
 
     cd $TP_SOURCE_DIR/$OPENTELEMETRY_SOURCE
+    # gcc-12 dropped transitive unistd.h, upstream never fixed it and removed the jaeger exporter in 1.9.0
+    grep -q "include <unistd.h>" exporters/jaeger/src/TUDPTransport.cc || \
+        sed -i 's|#include <sstream>  // std::stringstream|#include <sstream>  // std::stringstream\n#include <unistd.h>|' exporters/jaeger/src/TUDPTransport.cc
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/

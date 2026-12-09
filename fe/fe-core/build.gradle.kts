@@ -297,6 +297,7 @@ dependencies {
     implementation("software.amazon.awssdk:sts")
     implementation("software.amazon.awssdk:sso")
     implementation("software.amazon.awssdk:ssooidc")
+    runtimeOnly("software.amazon.awssdk:apache-client")
     implementation("software.amazon.awssdk:url-connection-client")
     implementation("tools.profiler:async-profiler")
     implementation("at.yawk.lz4:lz4-java")
