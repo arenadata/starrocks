@@ -522,6 +522,69 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         }
     }
 
+    /** Puts bob into the group eng through a file group provider that only his own property names. */
+    private static String[] bobNamesHisGroupProvider() throws Exception {
+        new MockUp<FileGroupProvider>() {
+            @Mock
+            public InputStream getPath(String groupFileUrl) {
+                return new ByteArrayInputStream("eng: bob".getBytes(StandardCharsets.UTF_8));
+            }
+        };
+        GlobalStateMgr.getCurrentState().getAuthenticationMgr()
+                .replayCreateGroupProvider("engroups", Map.of("type", "file", "group_file_url", "unused"));
+        executeAsRoot("alter user bob set properties (\"group_provider\" = \"engroups\")");
+        String[] savedGroupProvider = Config.group_provider;
+        Config.group_provider = new String[] {};
+        return savedGroupProvider;
+    }
+
+    @Test
+    public void testRolesOfTheUsersOwnGroupProviderApply() throws Exception {
+        // the FE default names no provider: the admin role reaches bob through his own
+        String[] savedGroupProvider = bobNamesHisGroupProvider();
+        try {
+            executeAsRoot("grant cluster_admin to external group eng");
+            HttpResult page = get("/", "Negotiate " + client("bob").firstTokenBase64(), null);
+            Assertions.assertEquals(200, page.code(), page.body());
+            HttpResult sql = postSql(SQL_API, "Negotiate " + client("bob").firstTokenBase64(), null, "show broker");
+            Assertions.assertEquals(200, sql.code(), sql.body());
+            Assertions.assertFalse(sql.body().contains("\"status\":\"FAILED\""), sql.body());
+
+            // the session of the login keeps them
+            HttpResult byCookie = get("/", null, sessionCookie(page));
+            Assertions.assertEquals(200, byCookie.code(), byCookie.body());
+
+            // a gateway asking for bob changes the account only, so his providers apply as well
+            HttpResult asBob = postSql(SQL_API + "?doAs=bob", knoxToken(), null, "show broker");
+            Assertions.assertEquals(200, asBob.code(), asBob.body());
+            Assertions.assertFalse(asBob.body().contains("\"status\":\"FAILED\""), asBob.body());
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
+    }
+
+    @Test
+    public void testNoRoleOfAGroupWithoutAProviderOfTheUser() throws Exception {
+        String[] savedGroupProvider = Config.group_provider;
+        try {
+            new MockUp<FileGroupProvider>() {
+                @Mock
+                public InputStream getPath(String groupFileUrl) {
+                    return new ByteArrayInputStream("eng: bob".getBytes(StandardCharsets.UTF_8));
+                }
+            };
+            GlobalStateMgr.getCurrentState().getAuthenticationMgr()
+                    .replayCreateGroupProvider("engroups", Map.of("type", "file", "group_file_url", "unused"));
+            executeAsRoot("grant cluster_admin to external group eng");
+            // nobody names the provider: bob stays without the role and cannot open the page
+            Config.group_provider = new String[] {};
+            HttpResult page = get("/", "Negotiate " + client("bob").firstTokenBase64(), null);
+            Assertions.assertEquals(401, page.code(), page.body());
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
+    }
+
     @Test
     public void testInvalidTokenGetsBasicChallenge() throws Exception {
         HttpResult result = get("/", "Negotiate " + Base64.getEncoder().encodeToString(new byte[32]), null);

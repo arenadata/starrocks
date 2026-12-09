@@ -238,12 +238,18 @@ public class AuthenticationHandler {
         return groups;
     }
 
+    /** The groups of a user of this cluster from the group providers that apply to it. */
+    public static Set<String> getGroups(UserIdentity user) {
+        return getGroups(user, user.getUser(),
+                GlobalStateMgr.getCurrentState().getAuthenticationMgr().getGroupProviderNamesForUser(user));
+    }
+
     /**
-     * Gives the context the groups of the user from the default group provider and the roles bound
+     * Gives the context the groups of the user from the group providers of the user and the roles bound
      * to them, as the mysql login does.
      */
     public static void setGroupsAndRoles(ConnectContext context, UserIdentity user) {
-        Set<String> groups = getGroups(user, user.getUser(), List.of(Config.group_provider));
+        Set<String> groups = getGroups(user);
         context.setGroups(groups);
         context.setCurrentRoleIds(user, groups);
     }

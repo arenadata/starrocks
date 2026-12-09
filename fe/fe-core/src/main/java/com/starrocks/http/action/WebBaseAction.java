@@ -187,8 +187,7 @@ public class WebBaseAction extends BaseAction {
                 currentUser = negotiated.user();
                 authInfo.fullUserName = currentUser.getUser();
                 authInfo.remoteIp = request.getHostString();
-                groups = AuthenticationHandler.getGroups(currentUser, currentUser.getUser(),
-                        List.of(Config.group_provider));
+                groups = AuthenticationHandler.getGroups(currentUser);
             } else {
                 authInfo = getAuthorizationInfo(request);
                 currentUser = checkPassword(authInfo);
