@@ -98,7 +98,8 @@ public class AuthenticationHandler {
                 provider.authenticate(context, matchedUserIdentity.getKey(), authResponse);
             }
 
-            return new AuthenticationResult(matchedUserIdentity.getKey(), List.of(Config.group_provider), null, "native");
+            return new AuthenticationResult(matchedUserIdentity.getKey(),
+                    authenticationMgr.getGroupProviderNamesForUser(matchedUserIdentity.getKey()), null, "native");
         }
     }
 

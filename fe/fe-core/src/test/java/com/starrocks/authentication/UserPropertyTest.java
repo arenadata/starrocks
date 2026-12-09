@@ -18,8 +18,11 @@ package com.starrocks.authentication;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
@@ -28,16 +31,20 @@ import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.DropCatalogStmt;
 import com.starrocks.sql.ast.GrantPrivilegeStmt;
 import com.starrocks.sql.ast.GrantRoleStmt;
+import com.starrocks.sql.ast.ShowUserPropertyStmt;
 import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -351,6 +358,7 @@ public class UserPropertyTest {
             properties.add(new Pair<>(UserProperty.PROP_MAX_USER_CONNECTIONS, "2000"));
             properties.add(new Pair<>(UserProperty.PROP_DATABASE, "database"));
             properties.add(new Pair<>(UserProperty.PROP_CATALOG, "catalog"));
+            properties.add(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "not_created_provider"));
             properties.add(new Pair<>("session.aaa", "bbb"));
             properties.add(new Pair<>("xxx", "yyy"));
 
@@ -360,6 +368,7 @@ public class UserPropertyTest {
             Assertions.assertEquals(2000, userProperty.getMaxConn());
             Assertions.assertEquals("database", userProperty.getDatabase());
             Assertions.assertEquals("catalog", userProperty.getCatalog());
+            Assertions.assertEquals(List.of("not_created_provider"), userProperty.getGroupProvider());
             Map<String, String> sessionVariables = userProperty.getSessionVariables();
             Assertions.assertEquals(1, sessionVariables.size());
             Assertions.assertEquals("bbb", sessionVariables.get("aaa"));
@@ -496,5 +505,84 @@ public class UserPropertyTest {
         UserProperty userProperty = new UserProperty();
         Map<String, String> sessionVariables = userProperty.getSessionVariables();
         Assertions.assertEquals(0, sessionVariables.size());
+    }
+
+    @Test
+    public void testUpdate_WithGroupProvider() throws Exception {
+        AuthenticationMgr authenticationMgr = starRocksAssert.getCtx().getGlobalStateMgr().getAuthenticationMgr();
+        new MockUp<LDAPGroupProvider>() {
+            @Mock
+            public void init() {
+            }
+        };
+        authenticationMgr.replayCreateGroupProvider("corp_groups", Map.of("type", "ldap"));
+        authenticationMgr.replayCreateGroupProvider("partner_groups", Map.of("type", "ldap"));
+
+        UserProperty userProperty = new UserProperty();
+        userProperty.update("root",
+                List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, " corp_groups, partner_groups")));
+        Assertions.assertEquals(List.of("corp_groups", "partner_groups"), userProperty.getGroupProvider());
+
+        // an unknown provider is refused and the property keeps its value
+        Assertions.assertThrows(DdlException.class, () -> userProperty.update("root",
+                List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "CORP_GROUPS"))));
+        Assertions.assertEquals(List.of("corp_groups", "partner_groups"), userProperty.getGroupProvider());
+
+        // separators only, and the empty value: the property is not set
+        userProperty.update("root", List.of(new Pair<>("GROUP_PROVIDER", " , ")));
+        Assertions.assertEquals(List.of(), userProperty.getGroupProvider());
+        userProperty.update("root", List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "")));
+        Assertions.assertEquals(List.of(), userProperty.getGroupProvider());
+    }
+
+    @Test
+    public void testGroupProviderOfAnOlderImageIsNotSet() {
+        UserProperty withoutField = GsonUtils.GSON
+                .fromJson("{\"m\":1024,\"d\":\"\",\"c\":\"default_catalog\"}", UserProperty.class);
+        Assertions.assertEquals(List.of(), withoutField.getGroupProvider());
+
+        UserProperty withNull = GsonUtils.GSON.fromJson("{\"gp\":null}", UserProperty.class);
+        Assertions.assertEquals(List.of(), withNull.getGroupProvider());
+    }
+
+    @Test
+    public void testGroupProviderPropertyByStatement() throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        AuthenticationMgr authenticationMgr = ctx.getGlobalStateMgr().getAuthenticationMgr();
+        new MockUp<LDAPGroupProvider>() {
+            @Mock
+            public void init() {
+            }
+        };
+        authenticationMgr.replayCreateGroupProvider("corp_groups", Map.of("type", "ldap"));
+
+        execute("CREATE USER dave IDENTIFIED BY '' PROPERTIES (\"group_provider\" = \"corp_groups\")");
+        Assertions.assertEquals(List.of("corp_groups"), authenticationMgr.getUserProperty("dave").getGroupProvider());
+        Assertions.assertEquals("corp_groups", propertyRows("dave").get(UserProperty.PROP_GROUP_PROVIDER));
+
+        execute("ALTER USER dave SET PROPERTIES (\"group_provider\" = \"\")");
+        Assertions.assertEquals(List.of(), authenticationMgr.getUserProperty("dave").getGroupProvider());
+        Assertions.assertEquals("", propertyRows("dave").get(UserProperty.PROP_GROUP_PROVIDER));
+
+        // a provider that does not exist is refused by the statement, and the user is not created
+        Assertions.assertThrows(DdlException.class, () -> execute(
+                "CREATE USER eve IDENTIFIED BY '' PROPERTIES (\"group_provider\" = \"no_such_provider\")"));
+        Assertions.assertFalse(authenticationMgr.doesUserExist(new UserIdentity("eve", "%")));
+    }
+
+    private void execute(String sql) throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser(sql, ctx), ctx);
+    }
+
+    private Map<String, String> propertyRows(String user) throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        ShowUserPropertyStmt stmt =
+                (ShowUserPropertyStmt) UtFrameUtils.parseStmtWithNewParser("SHOW PROPERTY FOR '" + user + "'", ctx);
+        Map<String, String> rows = new HashMap<>();
+        for (List<String> row : stmt.getRows(ctx)) {
+            rows.put(row.get(0), row.get(1));
+        }
+        return rows;
     }
 }

@@ -73,7 +73,7 @@ public class ExecuteAsExecutor {
     private static void refreshGroupsAndRoles(ConnectContext ctx, UserIdentity userIdentity) {
         try {
             // Get group provider list based on security integration
-            List<String> groupProviderList = getGroupProviderList(ctx);
+            List<String> groupProviderList = getGroupProviderList(ctx, userIdentity);
 
             // Query groups for the user
             Set<String> groups = AuthenticationHandler.getGroups(userIdentity, userIdentity.getUser(), groupProviderList);
@@ -92,15 +92,15 @@ public class ExecuteAsExecutor {
     }
 
     /**
-     * Get group provider list based on security integration
+     * Get group provider list based on security integration, or on the property of the user when the session has none
      */
-    private static List<String> getGroupProviderList(ConnectContext ctx) {
+    private static List<String> getGroupProviderList(ConnectContext ctx, UserIdentity user) {
         String securityIntegration = ctx.getSecurityIntegration();
 
-        // If no security integration is set, use default group provider
+        // If no security integration is set, use the group providers of the user
         if (securityIntegration == null || securityIntegration.isEmpty() ||
                 securityIntegration.equals("native")) {
-            return List.of(Config.group_provider);
+            return ctx.getGlobalStateMgr().getAuthenticationMgr().getGroupProviderNamesForUser(user);
         }
 
         // Try to get group provider from security integration

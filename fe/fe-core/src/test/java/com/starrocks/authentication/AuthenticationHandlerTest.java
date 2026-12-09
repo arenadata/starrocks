@@ -16,6 +16,7 @@ package com.starrocks.authentication;
 
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.mysql.MysqlPassword;
 import com.starrocks.persist.EditLog;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
@@ -53,6 +54,10 @@ public class AuthenticationHandlerTest {
             @Mock
             public void init() throws DdlException {
                 // do nothing
+            }
+
+            @Mock
+            public void destroy() {
             }
         };
     }
@@ -125,5 +130,63 @@ public class AuthenticationHandlerTest {
         ldapGroupProvider2.setUserToGroupCache(groups2);
         Assertions.assertEquals(Set.of("group3", "group4"),
                 ldapGroupProvider2.getGroup(context.getCurrentUserIdentity(), context.getDistinguishedName()));
+    }
+
+    @Test
+    public void testNativeLoginTakesTheGroupProvidersOfTheUser() throws Exception {
+        AuthenticationMgr authenticationMgr = new AuthenticationMgr();
+        GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
+        Config.group_provider = new String[] {"default_groups"};
+        try {
+            ldapGroupProvider(authenticationMgr, "own_groups", Map.of("u1", Set.of("own")));
+            ldapGroupProvider(authenticationMgr, "default_groups",
+                    Map.of("u1", Set.of("default"), "u2", Set.of("default")));
+
+            createUser(authenticationMgr, "u1", Map.of("group_provider", "own_groups"));
+            createUser(authenticationMgr, "u2", Map.of());
+
+            ConnectContext asU1 = new ConnectContext();
+            AuthenticationHandler.authenticate(asU1, "u1", "%", MysqlPassword.EMPTY_PASSWORD);
+            Assertions.assertEquals(Set.of("own"), asU1.getGroups());
+
+            // a user without the property keeps the FE default list
+            ConnectContext asU2 = new ConnectContext();
+            AuthenticationHandler.authenticate(asU2, "u2", "%", MysqlPassword.EMPTY_PASSWORD);
+            Assertions.assertEquals(Set.of("default"), asU2.getGroups());
+
+            // the property belongs to the user name, whatever host the account accepts
+            Assertions.assertEquals(List.of("own_groups"),
+                    authenticationMgr.getGroupProviderNamesForUser(new UserIdentity("u1", "10.0.0.1")));
+        } finally {
+            Config.group_provider = new String[] {};
+        }
+    }
+
+    @Test
+    public void testLoginKeepsWorkingWhenTheProviderOfTheUserIsGone() throws Exception {
+        AuthenticationMgr authenticationMgr = new AuthenticationMgr();
+        GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
+        ldapGroupProvider(authenticationMgr, "own_groups", Map.of("u1", Set.of("own")));
+        createUser(authenticationMgr, "u1", Map.of("group_provider", "own_groups"));
+
+        authenticationMgr.replayDropGroupProvider("own_groups");
+        ConnectContext context = new ConnectContext();
+        AuthenticationHandler.authenticate(context, "u1", "%", MysqlPassword.EMPTY_PASSWORD);
+        Assertions.assertEquals(Set.of(), context.getGroups());
+    }
+
+    private static void ldapGroupProvider(AuthenticationMgr authenticationMgr, String name,
+                                          Map<String, Set<String>> groups) {
+        authenticationMgr.replayCreateGroupProvider(name,
+                Map.of("type", "ldap", LDAPGroupProvider.LDAP_USER_SEARCH_ATTR, "uid"));
+        ((LDAPGroupProvider) authenticationMgr.getGroupProvider(name)).setUserToGroupCache(new HashMap<>(groups));
+    }
+
+    private static void createUser(AuthenticationMgr authenticationMgr, String name, Map<String, String> properties)
+            throws Exception {
+        CreateUserStmt stmt = new CreateUserStmt(new UserIdentity(name, "%"), true, null, List.of(), properties,
+                NodePosition.ZERO);
+        Analyzer.analyze(stmt, new ConnectContext());
+        authenticationMgr.createUser(stmt);
     }
 }

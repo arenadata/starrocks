@@ -4337,6 +4337,8 @@ public class Config extends ConfigBase {
 
     /**
      * The name of the group provider. If there are multiple, separate them with commas.
+     * A user can name its own group providers with its `group_provider` property; this list
+     * applies to the users that do not.
      */
     @ConfField(mutable = true)
     public static String[] group_provider = {};

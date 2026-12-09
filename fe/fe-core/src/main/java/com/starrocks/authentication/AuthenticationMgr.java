@@ -19,6 +19,7 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.authorization.UserPrivilegeCollectionV2;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.mysql.MysqlPassword;
@@ -704,5 +705,17 @@ public class AuthenticationMgr {
 
     public GroupProvider getGroupProvider(String name) {
         return nameToGroupProviderMap.get(name);
+    }
+
+    /**
+     * Names of the group providers whose groups the user carries: those named by its
+     * {@code group_provider} property, or the FE default list when the property is not set.
+     */
+    public List<String> getGroupProviderNamesForUser(UserIdentity user) {
+        UserProperty userProperty = userNameToProperty.get(user.getUser());
+        if (userProperty != null && !userProperty.getGroupProvider().isEmpty()) {
+            return userProperty.getGroupProvider();
+        }
+        return List.of(Config.group_provider);
     }
 }

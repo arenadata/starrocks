@@ -323,4 +323,49 @@ public class ExecuteAsExecutorTest {
         // Execute as target user should fail
         Assertions.assertThrows(ErrorReportException.class, () -> Authorizer.check(executeAsStmt, context));
     }
+
+    @Test
+    public void testExecuteAsTakesTheGroupProvidersOfTheUser() throws Exception {
+        ConnectContext context = new ConnectContext();
+        groupProvider("own_provider", Map.of("u1", Set.of("own_group")));
+        createUser("u1", Map.of("group_provider", "own_provider"));
+        createUser("impersonate_user", Map.of());
+
+        AuthenticationHandler.authenticate(context, "impersonate_user", "%", MysqlPassword.EMPTY_PASSWORD);
+        ExecuteAsExecutor.execute(new ExecuteAsStmt(new UserIdentity("u1", "%"), false), context);
+        Assertions.assertEquals(Set.of("own_group"), context.getGroups());
+    }
+
+    @Test
+    public void testExecuteAsFromASecurityIntegrationKeepsItsGroupProviders() throws Exception {
+        ConnectContext context = new ConnectContext();
+        groupProvider("own_provider", Map.of("u1", Set.of("own_group")));
+        createUser("u1", Map.of("group_provider", "own_provider"));
+        createUser("impersonate_user", Map.of());
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "AUTHENTICATION_LDAP_SIMPLE");
+        properties.put("group_provider", "ldap_group_provider");
+        authenticationMgr.replayCreateSecurityIntegration("ldap", properties);
+
+        AuthenticationHandler.authenticate(context, "impersonate_user", "%", MysqlPassword.EMPTY_PASSWORD);
+        context.setSecurityIntegration("ldap");
+        ExecuteAsExecutor.execute(new ExecuteAsStmt(new UserIdentity("u1", "%"), false), context);
+        // the integration of the session decides, whatever the property of the target says
+        Assertions.assertEquals(Set.of("group1"), context.getGroups());
+    }
+
+    private void groupProvider(String name, Map<String, Set<String>> groups) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(GroupProvider.GROUP_PROVIDER_PROPERTY_TYPE_KEY, "ldap");
+        properties.put(LDAPGroupProvider.LDAP_USER_SEARCH_ATTR, "uid");
+        authenticationMgr.replayCreateGroupProvider(name, properties);
+        ((LDAPGroupProvider) authenticationMgr.getGroupProvider(name)).setUserToGroupCache(new HashMap<>(groups));
+    }
+
+    private void createUser(String name, Map<String, String> properties) throws Exception {
+        CreateUserStmt stmt = new CreateUserStmt(new UserIdentity(name, "%"), true, null, List.of(), properties,
+                NodePosition.ZERO);
+        Analyzer.analyze(stmt, new ConnectContext());
+        authenticationMgr.createUser(stmt);
+    }
 }

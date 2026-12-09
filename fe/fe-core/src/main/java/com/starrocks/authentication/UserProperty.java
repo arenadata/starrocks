@@ -37,9 +37,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 // UserProperty is a class that represents the properties that are identified.
 public class UserProperty {
@@ -51,6 +53,7 @@ public class UserProperty {
     // In order to keep consistent with database, we support user to set session.catalog = xxx or catalog = yyy
     public static final String PROP_CATALOG = SessionVariable.CATALOG;
     public static final String PROP_SESSION_PREFIX = "session.";
+    public static final String PROP_GROUP_PROVIDER = "group_provider";
 
     public static final long MAX_CONN_DEFAULT_VALUE = 1024;
     public static final String CATALOG_DEFAULT_VALUE = InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
@@ -70,6 +73,9 @@ public class UserProperty {
 
     @SerializedName(value = "s")
     private Map<String, String> sessionVariables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+    @SerializedName(value = "gp")
+    private List<String> groupProvider = List.of();
 
     public void update(String userName, List<Pair<String, String>> properties) throws DdlException {
         AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
@@ -99,6 +105,8 @@ public class UserProperty {
             } else if (key.equalsIgnoreCase(PROP_CATALOG)) {
                 checkCatalog(value);
                 newCatalog = value;
+            } else if (key.equalsIgnoreCase(PROP_GROUP_PROVIDER)) {
+                checkGroupProvider(value);
             } else if (key.startsWith(PROP_SESSION_PREFIX)) {
                 String sessionKey = key.substring(PROP_SESSION_PREFIX.length());
                 if (sessionKey.equalsIgnoreCase(PROP_CATALOG)) {
@@ -129,6 +137,8 @@ public class UserProperty {
                 newDatabase = value;
             } else if (key.equalsIgnoreCase(PROP_CATALOG)) {
                 setCatalog(value);
+            } else if (key.equalsIgnoreCase(PROP_GROUP_PROVIDER)) {
+                setGroupProvider(value);
             } else if (key.startsWith(PROP_SESSION_PREFIX)) {
                 String sessionKey = key.substring(PROP_SESSION_PREFIX.length());
                 if (sessionKey.equalsIgnoreCase(PROP_CATALOG)) {
@@ -157,6 +167,8 @@ public class UserProperty {
                     setDatabase(value);
                 } else if (key.equalsIgnoreCase(PROP_CATALOG)) {
                     setCatalog(value);
+                } else if (key.equalsIgnoreCase(PROP_GROUP_PROVIDER)) {
+                    setGroupProvider(value);
                 } else if (key.startsWith(PROP_SESSION_PREFIX)) {
                     String sessionKey = key.substring(PROP_SESSION_PREFIX.length());
                     if (sessionKey.equalsIgnoreCase(PROP_CATALOG)) {
@@ -199,6 +211,10 @@ public class UserProperty {
 
     public void setSessionVariables(Map<String, String> sessions) {
         this.sessionVariables = sessions;
+    }
+
+    public List<String> getGroupProvider() {
+        return groupProvider == null ? List.of() : groupProvider;
     }
 
     // check the session variable
@@ -246,6 +262,19 @@ public class UserProperty {
         if (db == null) {
             String catalogDbName = newCatalog + "." + newDatabase;
             throw new StarRocksConnectorException(catalogDbName + " not exists");
+        }
+    }
+
+    // check whether the group providers exist
+    private void checkGroupProvider(String value) throws DdlException {
+        for (String part : value.split(",")) {
+            String name = part.trim();
+            if (name.isEmpty()) {
+                continue;
+            }
+            if (GlobalStateMgr.getCurrentState().getAuthenticationMgr().getGroupProvider(name) == null) {
+                throw new DdlException("group provider '" + name + "' does not exist");
+            }
         }
     }
 
@@ -298,6 +327,13 @@ public class UserProperty {
         } else {
             sessionVariables.put(sessionKey, value);
         }
+    }
+
+    private void setGroupProvider(String value) {
+        this.groupProvider = Arrays.stream(value.split(","))
+                .map(String::trim)
+                .filter(name -> !name.isEmpty())
+                .collect(Collectors.toUnmodifiableList());
     }
 
     public String getCatalog() {
