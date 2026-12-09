@@ -198,9 +198,9 @@ if [ ${BUILD_JAVA_EXT} = "ON" ]; then
     echo "Build Java Extensions"
     cd ${STARROCKS_HOME}/java-extensions
     if [ ${CLEAN} -eq 1 ]; then
-        ${MVN_CMD} clean
+        ${MVN_CMD} $MAVEN_RETRY_OPTS clean
     fi
-    ${MVN_CMD} $addon_mvn_opts package -DskipTests -T ${PARALLEL}
+    ${MVN_CMD} $addon_mvn_opts $MAVEN_RETRY_OPTS package -DskipTests -T ${PARALLEL}
     cd ${STARROCKS_HOME}
 else
     echo "Skip Building Java Extensions"
