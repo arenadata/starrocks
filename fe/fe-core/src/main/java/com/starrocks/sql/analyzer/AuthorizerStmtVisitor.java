@@ -21,6 +21,7 @@ import com.starrocks.analysis.HintNode;
 import com.starrocks.analysis.SetVarHint;
 import com.starrocks.analysis.TableName;
 import com.starrocks.analysis.TableRef;
+import com.starrocks.authentication.UserProperty;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.ColumnPrivilege;
@@ -1506,7 +1507,10 @@ public class AuthorizerStmtVisitor implements AstVisitor<Void, ConnectContext> {
     @Override
     public Void visitSetUserPropertyStatement(SetUserPropertyStmt statement, ConnectContext context) {
         String user = statement.getUser();
-        if (user != null && !user.equals(context.getCurrentUserIdentity().getUser())) {
+        // the group providers of a user decide the roles of its logins: only a holder of GRANT names them
+        boolean namesGroupProviders = statement.getPropertyList().stream()
+                .anyMatch(property -> property.getPropertyKey().equalsIgnoreCase(UserProperty.PROP_GROUP_PROVIDER));
+        if (namesGroupProviders || (user != null && !user.equals(context.getCurrentUserIdentity().getUser()))) {
             try {
                 Authorizer.checkSystemAction(context, PrivilegeType.GRANT);
             } catch (AccessDeniedException e) {

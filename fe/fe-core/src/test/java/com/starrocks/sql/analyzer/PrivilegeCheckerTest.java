@@ -1586,6 +1586,22 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
 
         sql = "drop role test_role";
         verifyGrantRevoke(sql, grantSql, revokeSql, err);
+
+        // the group providers of an account decide the roles of its logins: its own user does not name them
+        sql = "alter user test set properties (\"group_provider\" = \"any\")";
+        verifyGrantRevoke(sql, grantSql, revokeSql, err);
+
+        sql = "alter user test set properties (\"Group_Provider\" = \"\")";
+        verifyGrantRevoke(sql, grantSql, revokeSql, err);
+    }
+
+    @Test
+    public void testUserKeepsSettingItsOtherProperties() throws Exception {
+        // the group providers need GRANT; the limits of the account stay self-service
+        ctxToTestUser();
+        Authorizer.check(UtFrameUtils.parseStmtWithNewParser(
+                "alter user test set properties (\"max_user_connections\" = \"100\")", starRocksAssert.getCtx()),
+                starRocksAssert.getCtx());
     }
 
     @Test
