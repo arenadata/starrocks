@@ -16,6 +16,7 @@ package com.starrocks.authentication;
 
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.Pair;
 import com.starrocks.mysql.MysqlPassword;
 import com.starrocks.persist.EditLog;
 import com.starrocks.qe.ConnectContext;
@@ -136,6 +137,7 @@ public class AuthenticationHandlerTest {
     public void testNativeLoginTakesTheGroupProvidersOfTheUser() throws Exception {
         AuthenticationMgr authenticationMgr = new AuthenticationMgr();
         GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
+        String[] savedGroupProvider = Config.group_provider;
         Config.group_provider = new String[] {"default_groups"};
         try {
             ldapGroupProvider(authenticationMgr, "own_groups", Map.of("u1", Set.of("own")));
@@ -158,21 +160,37 @@ public class AuthenticationHandlerTest {
             Assertions.assertEquals(List.of("own_groups"),
                     authenticationMgr.getGroupProviderNamesForUser(new UserIdentity("u1", "10.0.0.1")));
         } finally {
-            Config.group_provider = new String[] {};
+            Config.group_provider = savedGroupProvider;
         }
     }
 
     @Test
-    public void testLoginKeepsWorkingWhenTheProviderOfTheUserIsGone() throws Exception {
+    public void testAGoneProviderOfTheUserIsNotReplacedByTheDefaultList() throws Exception {
         AuthenticationMgr authenticationMgr = new AuthenticationMgr();
         GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
-        ldapGroupProvider(authenticationMgr, "own_groups", Map.of("u1", Set.of("own")));
-        createUser(authenticationMgr, "u1", Map.of("group_provider", "own_groups"));
+        String[] savedGroupProvider = Config.group_provider;
+        Config.group_provider = new String[] {"default_groups"};
+        try {
+            ldapGroupProvider(authenticationMgr, "own_groups", Map.of("u1", Set.of("own")));
+            ldapGroupProvider(authenticationMgr, "kept_groups", Map.of("u1", Set.of("kept")));
+            ldapGroupProvider(authenticationMgr, "default_groups", Map.of("u1", Set.of("default")));
+            createUser(authenticationMgr, "u1", Map.of("group_provider", "own_groups,kept_groups"));
 
-        authenticationMgr.replayDropGroupProvider("own_groups");
-        ConnectContext context = new ConnectContext();
-        AuthenticationHandler.authenticate(context, "u1", "%", MysqlPassword.EMPTY_PASSWORD);
-        Assertions.assertEquals(Set.of(), context.getGroups());
+            // the provider that is gone costs its groups; the rest of the list stands and the FE default stays out
+            authenticationMgr.replayDropGroupProvider("own_groups");
+            ConnectContext context = new ConnectContext();
+            AuthenticationHandler.authenticate(context, "u1", "%", MysqlPassword.EMPTY_PASSWORD);
+            Assertions.assertEquals(Set.of("kept"), context.getGroups());
+
+            // an empty value puts the account back on the FE default list
+            authenticationMgr.updateUserProperty("u1",
+                    List.of(new Pair<>(UserProperty.PROP_GROUP_PROVIDER, "")));
+            context = new ConnectContext();
+            AuthenticationHandler.authenticate(context, "u1", "%", MysqlPassword.EMPTY_PASSWORD);
+            Assertions.assertEquals(Set.of("default"), context.getGroups());
+        } finally {
+            Config.group_provider = savedGroupProvider;
+        }
     }
 
     private static void ldapGroupProvider(AuthenticationMgr authenticationMgr, String name,

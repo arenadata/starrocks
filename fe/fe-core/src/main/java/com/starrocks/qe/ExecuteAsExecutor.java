@@ -49,7 +49,7 @@ public class ExecuteAsExecutor {
         UserIdentity userIdentity = stmt.getToUser();
         ctx.setCurrentUserIdentity(userIdentity);
 
-        // Refresh groups and roles for all users based on security integration
+        // Refresh groups and roles from the group providers of the user or of the security integration
         refreshGroupsAndRoles(ctx, userIdentity);
 
         if (!userIdentity.isEphemeral()) {
@@ -67,12 +67,12 @@ public class ExecuteAsExecutor {
     }
 
     /**
-     * Refresh groups and roles for user based on security integration
-     * This applies to all users (both external and native) to ensure proper permission refresh
+     * Refresh groups and roles for user. A native session takes the group providers of the property of the user,
+     * else the FE default list; a session of a security integration takes the providers of the integration
      */
     private static void refreshGroupsAndRoles(ConnectContext ctx, UserIdentity userIdentity) {
         try {
-            // Get group provider list based on security integration
+            // Get the group providers of the user, or of the security integration of the session
             List<String> groupProviderList = getGroupProviderList(ctx, userIdentity);
 
             // Query groups for the user
