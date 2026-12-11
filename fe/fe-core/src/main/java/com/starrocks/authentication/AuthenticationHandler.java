@@ -129,18 +129,17 @@ public class AuthenticationHandler {
 
             AuthenticationProvider provider = securityIntegration.getAuthenticationProvider();
             try {
-                provider.authenticate(context, UserIdentity.createEphemeralUserIdent(user, remoteHost), authResponse);
+                UserIdentity authenticatedUser = provider.authenticateAndGetUser(context, user, remoteHost, authResponse);
+                // the credentials may name an account of this cluster, as a kerberos ticket pinned with AS does
+                authenticationResult = authenticatedUser.isEphemeral()
+                        ? new AuthenticationResult(authenticatedUser, securityIntegration.getGroupProviderName(),
+                        securityIntegration.getGroupAllowedLoginList(), authMechanism)
+                        : new AuthenticationResult(authenticatedUser,
+                        authenticationMgr.getGroupProviderNamesForUser(authenticatedUser), null, "native");
             } catch (AuthenticationException e) {
                 exceptions.add(new Pair<>(authMechanism, e));
                 continue;
             }
-
-            authenticationResult = new AuthenticationResult(
-                    UserIdentity.createEphemeralUserIdent(user, remoteHost),
-                    securityIntegration.getGroupProviderName() == null ?
-                            List.of(Config.group_provider) : securityIntegration.getGroupProviderName(),
-                    securityIntegration.getGroupAllowedLoginList(),
-                    authMechanism);
         }
 
         if (authenticationResult == null && !exceptions.isEmpty()) {
