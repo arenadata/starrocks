@@ -2124,8 +2124,8 @@ public class Config extends ConfigBase {
      * authenticate the user to check whether it's a native user in SR,  i.e. it's created by SR and
      * its authentication info is stored in SR metadata.
      * <p>
-     * An integration of the chain answers a client that announced its plugin itself; a client with another
-     * plugin is switched to the first non-native integration of the chain.
+     * A client without an account is answered by the integration of the chain whose plugin it announced itself,
+     * and with another plugin is switched to the first non-native integration of the chain.
      * <p>
      * For more information about security integration, you can refer to
      * {@link com.starrocks.authentication.SecurityIntegration}

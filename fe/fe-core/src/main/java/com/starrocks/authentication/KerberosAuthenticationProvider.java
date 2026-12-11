@@ -28,6 +28,8 @@ import java.nio.ByteBuffer;
  * "auth_gssapi_client" and carries "SPN NUL mech" as plugin data; the auth response
  * holds the first raw GSS token, and further tokens are exchanged over the mysql
  * channel until the context is established.
+ * A client that announced the client plugin "auth_gssapi_client" itself gets the SPN in an AuthMoreData
+ * packet instead.
  * The provider of a kerberos account checks the source principal against the account; the provider
  * of a security integration of type kerberos takes the user from the principal by {@link KerberosLogin}.
  */

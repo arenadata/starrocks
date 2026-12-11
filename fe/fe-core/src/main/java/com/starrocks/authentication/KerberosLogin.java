@@ -105,7 +105,6 @@ public record KerberosLogin(UserIdentity user, SecurityIntegration integration) 
 
     /**
      * The kerberos account of a user name, or null when there is none identified with kerberos.
-     * User names cannot contain '@', so a realm-qualified principal maps to its user part only.
      */
     private static Map.Entry<UserIdentity, UserAuthenticationInfo> resolveAccount(String userName,
                                                                                    String remoteHost) {
