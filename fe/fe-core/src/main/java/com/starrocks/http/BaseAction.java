@@ -34,6 +34,7 @@
 
 package com.starrocks.http;
 
+import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.starrocks.authentication.AuthenticationException;
@@ -88,6 +89,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 public abstract class BaseAction implements IAction {
     private static final Logger LOG = LogManager.getLogger(BaseAction.class);
@@ -364,6 +366,23 @@ public abstract class BaseAction implements IAction {
             response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
                     KerberosHttpAuthenticator.negotiateHeader(result.replyToken()));
         }
+    }
+
+    /**
+     * The groups of a negotiated login, or a GroupDeniedException when the integration of its user
+     * does not permit them.
+     */
+    protected static Set<String> groupsOf(KerberosHttpAuthenticator.Result negotiated)
+            throws KerberosHttpAuthenticator.GroupDeniedException {
+        Set<String> groups = AuthenticationHandler.getGroups(negotiated.login());
+        List<String> permittedGroups = negotiated.login().permittedGroups();
+        if (AuthenticationHandler.isOutsidePermittedGroups(permittedGroups, groups)) {
+            throw new KerberosHttpAuthenticator.GroupDeniedException("user '" + negotiated.user().getUser()
+                    + "' is not in a group permitted by security integration '"
+                    + negotiated.login().integration().getName() + "' (groups: "
+                    + Joiner.on(", ").join(new TreeSet<>(groups)) + ")");
+        }
+        return groups;
     }
 
     public ActionAuthorizationInfo getAuthorizationInfo(BaseRequest request)

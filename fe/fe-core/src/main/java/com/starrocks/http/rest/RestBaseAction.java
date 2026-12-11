@@ -39,7 +39,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
-import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
@@ -118,7 +117,8 @@ public class RestBaseAction extends BaseAction {
             response.setContentType(JSON_CONTENT_TYPE);
             response.appendContent(new RestBaseResult(e.getMessage()).toJson());
             writeNegotiateContinuation(request, response, e);
-        } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
+        } catch (KerberosHttpAuthenticator.ProxyDeniedException |
+                KerberosHttpAuthenticator.GroupDeniedException e) {
             LOG.warn("failed to process url: {}", url, e);
             // echoes the requested user, so it must not be rendered as HTML
             response.setContentType(JSON_CONTENT_TYPE);
@@ -197,7 +197,8 @@ public class RestBaseAction extends BaseAction {
         ctx.setCurrentRoleIds(currentUser);
         if (negotiated != null) {
             // the groups of the user and the roles bound to them, as the mysql login has them
-            AuthenticationHandler.setGroupsAndRoles(ctx, currentUser);
+            ctx.setGroups(groupsOf(negotiated));
+            ctx.setCurrentRoleIds(currentUser, ctx.getGroups());
         } else {
             // the context lives as long as the channel: the groups of an earlier user of it must not count
             ctx.setGroups(Set.of());

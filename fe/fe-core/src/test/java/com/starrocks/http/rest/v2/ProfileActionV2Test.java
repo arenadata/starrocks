@@ -18,6 +18,7 @@ import com.google.common.reflect.TypeToken;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonSyntaxException;
 import com.starrocks.authentication.KerberosHttpAuthenticator;
+import com.starrocks.authentication.KerberosLogin;
 import com.starrocks.common.Pair;
 import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.common.util.ProfileManager;
@@ -102,7 +103,7 @@ public class ProfileActionV2Test extends StarRocksHttpTestCase {
         new MockUp<KerberosHttpAuthenticator>() {
             @Mock
             public static KerberosHttpAuthenticator.Result authenticate(BaseRequest request) {
-                return new KerberosHttpAuthenticator.Result(UserIdentity.ROOT, new byte[0]);
+                return new KerberosHttpAuthenticator.Result(new KerberosLogin(UserIdentity.ROOT, null), new byte[0]);
             }
         };
         new MockUp<RestBaseAction>() {

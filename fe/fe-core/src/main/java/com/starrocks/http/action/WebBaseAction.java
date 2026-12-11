@@ -35,7 +35,6 @@
 package com.starrocks.http.action;
 
 import com.google.common.base.Strings;
-import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
@@ -187,7 +186,7 @@ public class WebBaseAction extends BaseAction {
                 currentUser = negotiated.user();
                 authInfo.fullUserName = currentUser.getUser();
                 authInfo.remoteIp = request.getHostString();
-                groups = AuthenticationHandler.getGroups(currentUser);
+                groups = groupsOf(negotiated);
             } else {
                 authInfo = getAuthorizationInfo(request);
                 currentUser = checkPassword(authInfo);
@@ -229,7 +228,8 @@ public class WebBaseAction extends BaseAction {
         } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
             writeNegotiateContinuation(request, response, e);
             return false;
-        } catch (KerberosHttpAuthenticator.ProxyDeniedException e) {
+        } catch (KerberosHttpAuthenticator.ProxyDeniedException |
+                KerberosHttpAuthenticator.GroupDeniedException e) {
             // echoes the requested user, so it must not be rendered as HTML
             response.setContentType("text/plain; charset=UTF-8");
             response.appendContent(e.getMessage());

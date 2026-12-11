@@ -46,6 +46,7 @@ import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.awaitility.Awaitility;
+import org.json.JSONObject;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -105,7 +106,7 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         kdc.start();
 
         keytabFile = new File(workDir, "http.keytab");
-        kdc.createPrincipal(keytabFile, "HTTP/localhost", "alice", "bob", "knox/localhost");
+        kdc.createPrincipal(keytabFile, "HTTP/localhost", "alice", "bob", "carol", "knox/localhost");
 
         savedPrincipal = Config.kerberos_principal;
         savedKeytab = Config.kerberos_keytab;
@@ -229,12 +230,22 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         return login.headers().values("Set-Cookie").get(0).split(";", 2)[0];
     }
 
+    /** The message of a JSON body of the REST API, decoded: its serializer writes a single quote as an escape. */
+    private static String restMessage(String body) {
+        return new JSONObject(body).getString("msg");
+    }
+
     private KerberosTestClient client(String principal) throws Exception {
         return new KerberosTestClient(principal, REALM, keytabFile, HTTP_SPN, KerberosTestClient.SPNEGO_OID, true);
     }
 
     private String knoxToken() throws Exception {
         return "Negotiate " + client("knox/localhost").firstTokenBase64();
+    }
+
+    /** A fresh ticket of bob for each call: a ticket is accepted once, the acceptor keeps a replay cache. */
+    private String bobToken() throws Exception {
+        return "Negotiate " + client("bob").firstTokenBase64();
     }
 
     /** The reply of the server to the ticket of a client that asked for mutual authentication. */
@@ -441,8 +452,8 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         Assertions.assertTrue(sql.body().contains("sr_alice"), sql.body());
     }
 
-    /** Puts bob into the group eng through a file group provider; returns the provider setting to restore. */
-    private static String[] bobIsInGroupEng() throws Exception {
+    /** A file group provider engroups that puts bob into the group eng. */
+    private static void engroupsPutBobInEng() throws Exception {
         new MockUp<FileGroupProvider>() {
             @Mock
             public InputStream getPath(String groupFileUrl) {
@@ -451,6 +462,19 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         };
         GlobalStateMgr.getCurrentState().getAuthenticationMgr()
                 .replayCreateGroupProvider("engroups", Map.of("type", "file", "group_file_url", "unused"));
+    }
+
+    /** The integration krb with the properties, first in the authentication chain; returns the chain to restore. */
+    private static String[] kerberosIntegrationInChain(String properties) throws Exception {
+        executeAsRoot("create security integration krb properties (\"type\" = \"kerberos\"" + properties + ")");
+        String[] savedChain = Config.authentication_chain;
+        Config.authentication_chain = new String[] {"krb", "native"};
+        return savedChain;
+    }
+
+    /** Puts bob into the group eng through a file group provider; returns the provider setting to restore. */
+    private static String[] bobIsInGroupEng() throws Exception {
+        engroupsPutBobInEng();
         String[] savedGroupProvider = Config.group_provider;
         Config.group_provider = new String[] {"engroups"};
         return savedGroupProvider;
@@ -731,5 +755,114 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
 
         // nor does the session stand in when the ticket is missing altogether
         Assertions.assertEquals(401, get("/?doAs=bob", null, cookie).code());
+    }
+
+    @Test
+    public void testUserOfTheIntegrationLogsInBySpnego() throws Exception {
+        executeAsRoot("drop user bob");
+        engroupsPutBobInEng();
+        executeAsRoot("grant cluster_admin to external group eng");
+        String[] savedChain = kerberosIntegrationInChain(", \"group_provider\" = \"engroups\"");
+        try {
+            String[] savedGroupProvider = Config.group_provider;
+            Config.group_provider = new String[] {};
+            try {
+                // the fixture registers no local frontend, so a select gets no query queue slot
+                HttpResult sql = postSql(SQL_API, bobToken(), null, "show user");
+                Assertions.assertEquals(200, sql.code(), sql.body());
+                Assertions.assertTrue(sql.body().contains("bob"), sql.body());
+
+                // the session was granted with the group: a page needs NODE, which bob has through it
+                HttpResult page = get("/", bobToken(), null);
+                Assertions.assertEquals(200, page.code(), page.body());
+                HttpResult byCookie = get("/", null, sessionCookie(page));
+                Assertions.assertEquals(200, byCookie.code(), byCookie.body());
+            } finally {
+                Config.group_provider = savedGroupProvider;
+            }
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    @Test
+    public void testUserOutsideThePermittedGroupsIsRefusedWith403() throws Exception {
+        executeAsRoot("drop user bob");
+        engroupsPutBobInEng();
+        String[] savedChain = kerberosIntegrationInChain(
+                ", \"group_provider\" = \"engroups\", \"permitted_groups\" = \"managers\"");
+        try {
+            HttpResult sql = postSql(SQL_API, bobToken(), null);
+            Assertions.assertEquals(403, sql.code(), sql.body());
+            Assertions.assertTrue(restMessage(sql.body()).contains(
+                    "user 'bob' is not in a group permitted by security integration 'krb' (groups: eng)"), sql.body());
+
+            HttpResult page = get("/", bobToken(), null);
+            Assertions.assertEquals(403, page.code(), page.body());
+            Assertions.assertTrue(page.headers().get("Set-Cookie") == null, "no session for a refused user");
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    @Test
+    public void testAccountOfAnotherTypeKeepsItsNameFromTheIntegration() throws Exception {
+        executeAsRoot("create user carol identified by 'pwd'");
+        String[] savedChain = kerberosIntegrationInChain("");
+        try {
+            HttpResult sql = postSql(SQL_API, "Negotiate " + client("carol").firstTokenBase64(), null);
+            Assertions.assertEquals(401, sql.code(), sql.body());
+            Assertions.assertTrue(sql.body().contains("carol"), sql.body());
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    @Test
+    public void testKnoxActsForAUserWithoutAnAccount() throws Exception {
+        executeAsRoot("drop user bob");
+        engroupsPutBobInEng();
+        executeAsRoot("grant cluster_admin to external group eng");
+        String[] savedChain = kerberosIntegrationInChain(", \"group_provider\" = \"engroups\"");
+        try {
+            HttpResult sql = postSql(SQL_API + "?doAs=bob", knoxToken(), null, "show user");
+            Assertions.assertEquals(200, sql.code(), sql.body());
+            Assertions.assertTrue(sql.body().contains("bob"), sql.body());
+            // the gateway that removed doAs names the user the hadoop way
+            HttpResult byName = postSql(SQL_API + "?user.name=bob", knoxToken(), null, "show user");
+            Assertions.assertEquals(200, byName.code(), byName.body());
+            Assertions.assertTrue(byName.body().contains("bob"), byName.body());
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    @Test
+    public void testGatewayUserOutsideThePermittedGroupsGets403() throws Exception {
+        executeAsRoot("drop user bob");
+        engroupsPutBobInEng();
+        String[] savedChain = kerberosIntegrationInChain(
+                ", \"group_provider\" = \"engroups\", \"permitted_groups\" = \"managers\"");
+        try {
+            HttpResult sql = postSql(SQL_API + "?doAs=bob", knoxToken(), null);
+            Assertions.assertEquals(403, sql.code(), sql.body());
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    @Test
+    public void testUserWithoutTheIntegrationInTheChainIsRefusedAsBefore() throws Exception {
+        executeAsRoot("drop user bob");
+        String[] savedChain = Config.authentication_chain;
+        Config.authentication_chain = new String[] {"native"};
+        try {
+            HttpResult sql = postSql(SQL_API, "Negotiate " + client("bob").firstTokenBase64(), null);
+            Assertions.assertEquals(401, sql.code(), sql.body());
+            Assertions.assertTrue(restMessage(sql.body()).contains("no StarRocks user 'bob' identified with kerberos"),
+                    sql.body());
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
     }
 }

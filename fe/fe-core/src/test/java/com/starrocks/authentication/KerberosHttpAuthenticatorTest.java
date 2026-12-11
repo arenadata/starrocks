@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -68,9 +69,11 @@ public class KerberosHttpAuthenticatorTest {
     private static final List<byte[]> ACCEPTED_TOKENS = new ArrayList<>();
 
     private String savedProxyUsers;
+    private String[] savedChain;
 
     @BeforeEach
     public void setUp() throws Exception {
+        savedChain = Config.authentication_chain;
         spnegoEnabled = true;
         principalShared = false;
         established = true;
@@ -144,6 +147,7 @@ public class KerberosHttpAuthenticatorTest {
     @AfterEach
     public void tearDown() {
         Config.http_kerberos_proxyusers = savedProxyUsers;
+        Config.authentication_chain = savedChain;
         KerberosHttpAuthenticator.resetForTest();
     }
 
@@ -151,6 +155,13 @@ public class KerberosHttpAuthenticatorTest {
         CreateUserStmt stmt = (CreateUserStmt) SqlParser.parse(sql, 32).get(0);
         Analyzer.analyze(stmt, new ConnectContext());
         GlobalStateMgr.getCurrentState().getAuthenticationMgr().createUser(stmt);
+    }
+
+    /** The integration krb of type kerberos, first in the chain before native or left out of it. */
+    private static void kerberosIntegration(boolean inChain) throws Exception {
+        GlobalStateMgr.getCurrentState().getAuthenticationMgr()
+                .createSecurityIntegration("krb", Map.of("type", "kerberos"), true);
+        Config.authentication_chain = new String[] {inChain ? "krb" : "native"};
     }
 
     private static BaseRequest request(String uri, String authorization) {
@@ -531,5 +542,74 @@ public class KerberosHttpAuthenticatorTest {
     public void testContinuationChallenge() {
         Assertions.assertEquals(List.of("Negotiate Bw==", "Basic realm=\"\""),
                 KerberosHttpAuthenticator.continuationChallenges(new byte[] {7}));
+    }
+
+    @Test
+    public void testNamelessPrincipalBecomesAUserOfTheIntegration() throws Exception {
+        kerberosIntegration(true);
+        srcPrincipal = "carol@EXAMPLE.COM";
+        KerberosHttpAuthenticator.Result result = KerberosHttpAuthenticator.authenticate(negotiateRequest("/", TOKEN));
+        Assertions.assertTrue(result.user().isEphemeral());
+        Assertions.assertEquals("carol", result.user().getUser());
+        Assertions.assertEquals("krb", result.login().integration().getName());
+    }
+
+    @Test
+    public void testAccountOfAnotherTypeKeepsItsName() throws Exception {
+        createUser("create user carol identified by 'pwd'");
+        kerberosIntegration(true);
+        srcPrincipal = "carol@EXAMPLE.COM";
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+        Assertions.assertTrue(e.getMessage().contains("carol"), e.getMessage());
+    }
+
+    @Test
+    public void testGatewayActsForAUserWithoutAnAccount() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        kerberosIntegration(true);
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertEquals("carol", authenticate("/system?doAs=carol").getUser());
+        Assertions.assertEquals("carol", authenticate("/system?user.name=carol").getUser());
+    }
+
+    @Test
+    public void testGatewayNameOfAnotherTypeOfAccountIsStillRefused() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        createUser("create user carol identified by 'pwd'");
+        kerberosIntegration(true);
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol"));
+    }
+
+    @Test
+    public void testGatewayNameIsRefusedWithoutTheIntegration() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        kerberosIntegration(false);
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol"));
+    }
+
+    @Test
+    public void testGatewayNameThatIsNoUserNameIsRefused() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        kerberosIntegration(true);
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol@EXAMPLE.COM"));
+    }
+
+    @Test
+    public void testGatewayNameIsFreeFromAHostTheAccountDoesNotAccept() throws Exception {
+        Config.http_kerberos_proxyusers = "knox";
+        createUser("create user carol@'10.%' identified with kerberos");
+        kerberosIntegration(true);
+        srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
+        Assertions.assertTrue(authenticate("/system?doAs=carol").isEphemeral());
+    }
+
+    @Test
+    public void testGatewayItselfWithoutAnAccountIsAUserOfTheIntegration() throws Exception {
+        kerberosIntegration(true);
+        srcPrincipal = "knox/localhost@EXAMPLE.COM";
+        Assertions.assertEquals("knox/localhost", authenticate("/").getUser());
     }
 }

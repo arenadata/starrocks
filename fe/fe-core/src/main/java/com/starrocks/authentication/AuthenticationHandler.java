@@ -187,12 +187,9 @@ public class AuthenticationHandler {
         // Step 5: Validate group access permissions
         // If authentication result specifies allowed groups, verify user belongs to at least one
         // This ensures users can only access groups they are authorized for
-        if (authenticationResult.authenticatedGroupList != null && !authenticationResult.authenticatedGroupList.isEmpty()) {
-            Set<String> intersection = new HashSet<>(groups);
-            intersection.retainAll(authenticationResult.authenticatedGroupList);
-            if (intersection.isEmpty()) {
-                throw new AuthenticationException(ErrorCode.ERR_GROUP_ACCESS_DENY, user, Joiner.on(",").join(groups));
-            }
+        if (authenticationResult.authenticatedGroupList != null
+                && isOutsidePermittedGroups(authenticationResult.authenticatedGroupList, groups)) {
+            throw new AuthenticationException(ErrorCode.ERR_GROUP_ACCESS_DENY, user, Joiner.on(",").join(groups));
         }
 
         // Step 6: Apply user properties for non-ephemeral users
@@ -237,19 +234,13 @@ public class AuthenticationHandler {
         return groups;
     }
 
-    /** The groups of a user of this cluster from the group providers that apply to it. */
-    public static Set<String> getGroups(UserIdentity user) {
-        return getGroups(user, user.getUser(),
-                GlobalStateMgr.getCurrentState().getAuthenticationMgr().getGroupProviderNamesForUser(user));
+    /** The groups of a kerberos login from the group providers whose groups its user carries. */
+    public static Set<String> getGroups(KerberosLogin login) {
+        return getGroups(login.user(), login.user().getUser(), login.groupProviderNames());
     }
 
-    /**
-     * Gives the context the groups of the user from the group providers of the user and the roles bound
-     * to them, as the mysql login does.
-     */
-    public static void setGroupsAndRoles(ConnectContext context, UserIdentity user) {
-        Set<String> groups = getGroups(user);
-        context.setGroups(groups);
-        context.setCurrentRoleIds(user, groups);
+    /** True when only some groups are permitted and the user is in none of them. */
+    public static boolean isOutsidePermittedGroups(List<String> permittedGroups, Set<String> groups) {
+        return !permittedGroups.isEmpty() && groups.stream().noneMatch(permittedGroups::contains);
     }
 }

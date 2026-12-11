@@ -22,8 +22,6 @@ import com.google.common.cache.RemovalListener;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.http.BaseRequest;
-import com.starrocks.mysql.privilege.AuthPlugin;
-import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.UserIdentity;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -32,8 +30,6 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -70,13 +66,23 @@ public final class KerberosHttpAuthenticator {
             })
             .build();
 
-    /** Authenticated request: the user and the reply token for the WWW-Authenticate header. */
-    public record Result(UserIdentity user, byte[] replyToken) {
+    /** Authenticated request: the login and the reply token for the WWW-Authenticate header. */
+    public record Result(KerberosLogin login, byte[] replyToken) {
+        public UserIdentity user() {
+            return login.user();
+        }
     }
 
     /** The authenticated principal is not allowed to act for the user named by {@code doAs}. */
     public static final class ProxyDeniedException extends AccessDeniedException {
         public ProxyDeniedException(String message) {
+            super(message);
+        }
+    }
+
+    /** The user is in none of the groups that the security integration of its login permits. */
+    public static final class GroupDeniedException extends AccessDeniedException {
+        public GroupDeniedException(String message) {
             super(message);
         }
     }
@@ -174,8 +180,9 @@ public final class KerberosHttpAuthenticator {
 
     /**
      * Authenticates the request by its Negotiate token; any failure is an {@link AccessDeniedException}.
-     * A request that names a user with {@code doAs} or {@code user.name} is answered as that user,
-     * once the principal is a listed proxy.
+     * The user is the {@link KerberosLogin} of the principal. A request that names a user with
+     * {@code doAs} or {@code user.name} is answered as the login of that name, once the principal is a
+     * listed proxy.
      */
     public static Result authenticate(BaseRequest request) throws AccessDeniedException {
         byte[] token = negotiateToken(request);
@@ -210,17 +217,21 @@ public final class KerberosHttpAuthenticator {
             throw new ProxyDeniedException(sourcePrincipal + " is not allowed to act for other users ("
                     + impersonationParameter(request) + "=" + doAs + ")");
         }
-        String userName = doAs.isEmpty() ? shortName(sourcePrincipal) : doAs;
-
-        Map.Entry<UserIdentity, UserAuthenticationInfo> account = doAs.isEmpty()
-                ? accountForPrincipal(sourcePrincipal, request) : resolveAccount(doAs, request);
-        if (account == null) {
+        String userName = doAs.isEmpty() ? KerberosLogin.userNameOf(sourcePrincipal) : doAs;
+        KerberosLogin login;
+        try {
+            login = doAs.isEmpty() ? KerberosLogin.ofPrincipal(sourcePrincipal, request.getHostString())
+                    : KerberosLogin.ofUserName(doAs, request.getHostString());
+        } catch (AuthenticationException e) {
+            throw new AccessDeniedException(e.getMessage());
+        }
+        if (login == null) {
             LOG.warn("no StarRocks user identified with kerberos for principal {}, user name '{}', remote ip {}",
                     sourcePrincipal, userName, request.getHostString());
             throw new AccessDeniedException(
                     "no StarRocks user '" + userName + "' identified with kerberos for principal " + sourcePrincipal);
         }
-        return new Result(account.getKey(), accepted.outputToken());
+        return new Result(login, accepted.outputToken());
     }
 
     /**
@@ -337,53 +348,7 @@ public final class KerberosHttpAuthenticator {
         return space < 0 ? trimmed : trimmed.substring(0, space);
     }
 
-    /**
-     * The kerberos account of a principal: the account named by its user part when that matches the
-     * principal, or else the account pinned to the principal with AS. A principal pinned to several
-     * users maps to none of them, and a user name that resolves to another account of that user
-     * does not take the principal.
-     */
-    private static Map.Entry<UserIdentity, UserAuthenticationInfo> accountForPrincipal(String principal,
-            BaseRequest request) throws AccessDeniedException {
-        Map.Entry<UserIdentity, UserAuthenticationInfo> account = resolveAccount(shortName(principal), request);
-        if (account != null && isBoundTo(account, principal)) {
-            return account;
-        }
-
-        Set<String> pinnedUsers = GlobalStateMgr.getCurrentState().getAuthenticationMgr()
-                .getUsersPinnedToPrincipal(principal, request.getHostString());
-        if (pinnedUsers.size() > 1) {
-            throw new AccessDeniedException(
-                    "principal " + principal + " is pinned to several StarRocks users " + pinnedUsers);
-        }
-        if (pinnedUsers.isEmpty()) {
-            return null;
-        }
-        account = resolveAccount(pinnedUsers.iterator().next(), request);
-        return account != null && isBoundTo(account, principal) ? account : null;
-    }
-
-    /** True when the account is the one the principal belongs to: by its name, or by the AS it is pinned with. */
-    private static boolean isBoundTo(Map.Entry<UserIdentity, UserAuthenticationInfo> account, String principal) {
-        return KerberosAuthenticationProvider.matchesRequestedUser(account.getKey().getUser(),
-                account.getValue().getAuthString(), principal);
-    }
-
-    /**
-     * The kerberos account of a user name, or null when there is none identified with kerberos.
-     * User names cannot contain '@', so a realm-qualified principal maps to its user part only.
-     */
-    private static Map.Entry<UserIdentity, UserAuthenticationInfo> resolveAccount(String userName,
-            BaseRequest request) {
-        Map.Entry<UserIdentity, UserAuthenticationInfo> account = GlobalStateMgr.getCurrentState()
-                .getAuthenticationMgr().getBestMatchedUserIdentity(userName, request.getHostString());
-        if (account == null || !AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(
-                account.getValue().getAuthPlugin())) {
-            return null;
-        }
-        return account;
-    }
-
+    /** The principal without its realm. */
     private static String shortName(String principal) {
         int realmSeparator = principal.indexOf('@');
         return realmSeparator < 0 ? principal : principal.substring(0, realmSeparator);
