@@ -18,16 +18,23 @@ import com.google.common.base.Joiner;
 import com.starrocks.analysis.InformationFunction;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
+import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.mysql.MysqlCodec;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.persist.EditLog;
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeTestUtil;
 import com.starrocks.sql.analyzer.Analyzer;
+import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.analyzer.SecurityIntegrationStatementAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UserIdentity;
@@ -42,6 +49,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
+import org.ietf.jgss.GSSCredential;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -824,5 +832,130 @@ public class SecurityIntegrationTest {
 
         // Clean up
         authenticationMgr.replayDropSecurityIntegration("ldap_pattern");
+    }
+
+    @Test
+    public void testKerberosSecurityIntegration() throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "kerberos");
+        properties.put("group_provider", "engroups, corp");
+        properties.put("permitted_groups", "analysts");
+        authenticationMgr.createSecurityIntegration("krb", properties, true);
+
+        SecurityIntegration integration = authenticationMgr.getSecurityIntegration("krb");
+        Assertions.assertTrue(integration instanceof KerberosSecurityIntegration);
+        Assertions.assertEquals(List.of("engroups", "corp"), integration.getGroupProviderName());
+        Assertions.assertEquals(List.of("analysts"), integration.getGroupAllowedLoginList());
+
+        // the subtype is registered: the integration survives the image
+        AuthenticationMgr loaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(authenticationMgr),
+                AuthenticationMgr.class);
+        Assertions.assertTrue(loaded.getSecurityIntegration("krb") instanceof KerberosSecurityIntegration);
+
+        authenticationMgr.dropSecurityIntegration("krb", true);
+        Assertions.assertNull(authenticationMgr.getSecurityIntegration("krb"));
+    }
+
+    @Test
+    public void testKerberosTypeInAnyCaseIsAcceptedByTheFactory() {
+        Assertions.assertTrue(SecurityIntegrationFactory.createSecurityIntegration("krb", Map.of("type", "KERBEROS"))
+                instanceof KerberosSecurityIntegration);
+        SecurityIntegrationFactory.checkSecurityIntegrationIsSupported("kerberos");
+    }
+
+    @Test
+    public void testSecondKerberosSecurityIntegrationIsRejected() throws Exception {
+        authenticationMgr.createSecurityIntegration("krb", Map.of("type", "kerberos"), true);
+        CreateSecurityIntegrationStatement second = (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                "CREATE SECURITY INTEGRATION krb2 PROPERTIES (\"type\" = \"kerberos\")",
+                ctx.getSessionVariable().getSqlMode());
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> SecurityIntegrationStatementAnalyzer.analyze(second, ctx));
+        Assertions.assertEquals("a security integration of type kerberos already exists: 'krb'", e.getDetailMsg());
+    }
+
+    @Test
+    public void testKerberosIntegrationNeedsSecurityOnSystem() throws Exception {
+        ConnectContext user = UtFrameUtils.initCtxForNewPrivilege(new UserIdentity("nobody", "%"));
+        StatementBase stmt = SqlParser.parseSingleStatement(
+                "CREATE SECURITY INTEGRATION krb PROPERTIES (\"type\" = \"kerberos\")",
+                user.getSessionVariable().getSqlMode());
+        ErrorReportException e = Assertions.assertThrows(ErrorReportException.class, () -> Authorizer.check(stmt, user));
+        Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED, e.getErrorCode());
+    }
+
+    @Test
+    public void testKerberosIntegrationProviderDeniesAHandshakeWithoutAPrincipal() throws Exception {
+        authenticationMgr.createSecurityIntegration("krb", Map.of("type", "kerberos"), true);
+        AuthenticationProvider provider =
+                authenticationMgr.getSecurityIntegration("krb").getAuthenticationProvider();
+        fakeKerberosHandshake(null);
+
+        AuthenticationException e = Assertions.assertThrows(AuthenticationException.class,
+                () -> provider.authenticateAndGetUser(new ConnectContext(), "alice", "127.0.0.1", new byte[] {1}));
+        Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, e.getErrorCode());
+    }
+
+    @Test
+    public void testKerberosIntegrationProviderDoesNotAuthenticateAsAnotherUsersAccount() throws Exception {
+        createUser("create user sr_alice identified with kerberos as 'alice@EXAMPLE.COM'");
+        authenticationMgr.createSecurityIntegration("krb", Map.of("type", "kerberos"), true);
+        AuthenticationProvider provider =
+                authenticationMgr.getSecurityIntegration("krb").getAuthenticationProvider();
+        String[] savedChain = Config.authentication_chain;
+        Config.authentication_chain = new String[] {"krb", "native"};
+        fakeKerberosHandshake("alice@EXAMPLE.COM");
+
+        try {
+            UserIdentity user = provider.authenticateAndGetUser(
+                    new ConnectContext(), "alice", "127.0.0.1", new byte[] {1});
+            Assertions.assertEquals(new UserIdentity("sr_alice", "%"), user);
+            Assertions.assertFalse(user.isEphemeral());
+
+            // the ticket belongs to sr_alice: it does not authenticate the ephemeral user alice
+            AuthenticationException e = Assertions.assertThrows(AuthenticationException.class,
+                    () -> provider.authenticate(new ConnectContext(),
+                            UserIdentity.createEphemeralUserIdent("alice", "127.0.0.1"), new byte[] {1}));
+            Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, e.getErrorCode());
+        } finally {
+            Config.authentication_chain = savedChain;
+        }
+    }
+
+    private void createUser(String sql) throws Exception {
+        CreateUserStmt stmt = (CreateUserStmt) SqlParser.parse(sql, 32).get(0);
+        Analyzer.analyze(stmt, new ConnectContext());
+        authenticationMgr.createUser(stmt);
+    }
+
+    /** Fakes the GSS handshake of the kerberos provider: it ends at once with the source principal. */
+    private static void fakeKerberosHandshake(String principal) {
+        new MockUp<KerberosLoginManager>() {
+            @Mock
+            public static boolean isLoggedIn() {
+                return true;
+            }
+
+            @Mock
+            public static GSSCredential acceptorCredential() {
+                return null;
+            }
+        };
+        new MockUp<GssAcceptor>() {
+            @Mock
+            private void $init(GSSCredential acceptorCredential) {
+                // do nothing
+            }
+
+            @Mock
+            public GssAcceptor.GssAcceptResult accept(byte[] token) {
+                return new GssAcceptor.GssAcceptResult(true, principal, null);
+            }
+
+            @Mock
+            public void close() {
+                // do nothing
+            }
+        };
     }
 }

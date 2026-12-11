@@ -20,6 +20,7 @@ import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.authorization.UserPrivilegeCollectionV2;
 import com.starrocks.common.Config;
+import com.starrocks.common.ConfigBase;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.mysql.MysqlPassword;
@@ -55,6 +56,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 
 public class AuthenticationMgr {
     private static final Logger LOG = LogManager.getLogger(AuthenticationMgr.class);
@@ -628,6 +630,29 @@ public class AuthenticationMgr {
 
     public Set<SecurityIntegration> getAllSecurityIntegrations() {
         return new HashSet<>(nameToSecurityIntegrationMap.values());
+    }
+
+    /**
+     * The first security integration of {@code Config.authentication_chain} that meets the condition, or
+     * null when none does. {@code native} and the names of the chain that have no integration are passed over.
+     */
+    public SecurityIntegration getIntegrationInChain(Predicate<SecurityIntegration> condition) {
+        for (String authMechanism : Config.authentication_chain) {
+            if (ConfigBase.AUTHENTICATION_CHAIN_MECHANISM_NATIVE.equals(authMechanism)) {
+                continue;
+            }
+            SecurityIntegration integration = nameToSecurityIntegrationMap.get(authMechanism);
+            if (integration != null && condition.test(integration)) {
+                return integration;
+            }
+        }
+        return null;
+    }
+
+    /** The security integration of type kerberos that has a place in the authentication chain, or null. */
+    public SecurityIntegration getKerberosIntegrationInChain() {
+        return getIntegrationInChain(integration ->
+                AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(integration.getType()));
     }
 
     public void replayCreateSecurityIntegration(String name, Map<String, String> propertyMap)

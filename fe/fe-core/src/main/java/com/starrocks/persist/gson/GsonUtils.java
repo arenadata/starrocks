@@ -78,6 +78,7 @@ import com.starrocks.alter.reshard.SplittingTablet;
 import com.starrocks.authentication.FileGroupProvider;
 import com.starrocks.authentication.GroupProvider;
 import com.starrocks.authentication.JWTSecurityIntegration;
+import com.starrocks.authentication.KerberosSecurityIntegration;
 import com.starrocks.authentication.LDAPGroupProvider;
 import com.starrocks.authentication.OAuth2SecurityIntegration;
 import com.starrocks.authentication.SecurityIntegration;
@@ -363,7 +364,8 @@ public class GsonUtils {
             RuntimeTypeAdapterFactory.of(SecurityIntegration.class, "clazz")
                     .registerSubtype(JWTSecurityIntegration.class, "JWTSecurityIntegration")
                     .registerSubtype(SimpleLDAPSecurityIntegration.class, "SimpleLDAPSecurityIntegration")
-                    .registerSubtype(OAuth2SecurityIntegration.class, "OAuth2SecurityIntegration");
+                    .registerSubtype(OAuth2SecurityIntegration.class, "OAuth2SecurityIntegration")
+                    .registerSubtype(KerberosSecurityIntegration.class, "KerberosSecurityIntegration");
 
     private static final RuntimeTypeAdapterFactory<GroupProvider> GROUP_PROVIDER_RUNTIME_TYPE_ADAPTER_FACTORY =
             RuntimeTypeAdapterFactory.of(GroupProvider.class, "clazz")

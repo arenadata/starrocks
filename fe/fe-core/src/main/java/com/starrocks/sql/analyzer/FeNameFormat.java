@@ -160,8 +160,13 @@ public class FeNameFormat {
         }
     }
 
+    public static boolean isUserName(String userName) {
+        return userName != null && !userName.isEmpty() && userName.matches(MYSQL_USER_NAME_REGEX)
+                && userName.length() <= 64;
+    }
+
     public static void checkUserName(String userName) {
-        if (Strings.isNullOrEmpty(userName) || !userName.matches(MYSQL_USER_NAME_REGEX) || userName.length() > 64) {
+        if (!isUserName(userName)) {
             throw new SemanticException("invalid user name: " + userName);
         }
     }

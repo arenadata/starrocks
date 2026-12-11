@@ -28,14 +28,27 @@ import java.nio.ByteBuffer;
  * "auth_gssapi_client" and carries "SPN NUL mech" as plugin data; the auth response
  * holds the first raw GSS token, and further tokens are exchanged over the mysql
  * channel until the context is established.
+ * The provider of a kerberos account checks the source principal against the account; the provider
+ * of a security integration of type kerberos takes the user from the principal by {@link KerberosLogin}.
  */
 public class KerberosAuthenticationProvider implements AuthenticationProvider {
     private static final int MAX_GSS_ROUNDS = 10;
 
     private final String authString;
+    private final boolean integration;
 
     public KerberosAuthenticationProvider(String authString) {
+        this(authString, false);
+    }
+
+    private KerberosAuthenticationProvider(String authString, boolean integration) {
         this.authString = authString;
+        this.integration = integration;
+    }
+
+    /** The provider of a security integration of type kerberos. */
+    public static KerberosAuthenticationProvider forIntegration() {
+        return new KerberosAuthenticationProvider(null, true);
     }
 
     @Override
@@ -57,14 +70,42 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
     @Override
     public void authenticate(ConnectContext context, UserIdentity userIdentity, byte[] authResponse)
             throws AuthenticationException {
-        if (!KerberosLoginManager.isLoggedIn()) {
-            throw new AuthenticationException("kerberos login is not enabled on this FE");
+        if (integration) {
+            UserIdentity user = authenticateAndGetUser(context, userIdentity.getUser(), userIdentity.getHost(),
+                    authResponse);
+            // a ticket that belongs to an account of this cluster does not authenticate the ephemeral user asked for
+            if (!user.isEphemeral()) {
+                throw new AuthenticationException(ErrorCode.ERR_AUTHENTICATION_FAIL, userIdentity.getUser(), "YES");
+            }
+            return;
         }
         String srcPrincipal = acceptGssTokens(context, authResponse);
         String requestedUser = userIdentity.getUser();
         if (!matchesRequestedUser(requestedUser, authString, srcPrincipal)) {
             throw new AuthenticationException(ErrorCode.ERR_AUTHENTICATION_FAIL, requestedUser, "YES");
         }
+    }
+
+    /**
+     * The provider of a security integration takes the user from the source principal by the rule of
+     * {@link KerberosLogin}; the principal has to carry the requested user name. The provider of an
+     * account answers as the default does.
+     */
+    @Override
+    public UserIdentity authenticateAndGetUser(ConnectContext context, String user, String remoteHost,
+                                               byte[] authResponse) throws AuthenticationException {
+        if (!integration) {
+            return AuthenticationProvider.super.authenticateAndGetUser(context, user, remoteHost, authResponse);
+        }
+        String principal = acceptGssTokens(context, authResponse);
+        if (principal == null || !user.equals(KerberosLogin.userNameOf(principal))) {
+            throw new AuthenticationException(ErrorCode.ERR_AUTHENTICATION_FAIL, user, "YES");
+        }
+        KerberosLogin login = KerberosLogin.ofPrincipal(principal, remoteHost);
+        if (login == null) {
+            throw new AuthenticationException(ErrorCode.ERR_AUTHENTICATION_FAIL, user, "YES");
+        }
+        return login.user();
     }
 
     /**
@@ -82,8 +123,12 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
         return srcPrincipal.equals(requestedUser) || srcPrincipal.startsWith(requestedUser + "@");
     }
 
+    /** The source principal of the GSS handshake over the mysql channel. */
     private String acceptGssTokens(ConnectContext context, byte[] firstToken)
             throws AuthenticationException {
+        if (!KerberosLoginManager.isLoggedIn()) {
+            throw new AuthenticationException("kerberos login is not enabled on this FE");
+        }
         if (firstToken == null || firstToken.length == 0) {
             throw new AuthenticationException("empty kerberos token");
         }

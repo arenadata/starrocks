@@ -30,6 +30,17 @@ public interface AuthenticationProvider {
     void authenticate(ConnectContext context, UserIdentity userIdentity, byte[] authResponse) throws AuthenticationException;
 
     /**
+     * Authenticates the response and names the user it belongs to: the ephemeral user of the requested name,
+     * unless the credentials themselves carry the name.
+     */
+    default UserIdentity authenticateAndGetUser(ConnectContext context, String user, String remoteHost,
+                                                byte[] authResponse) throws AuthenticationException {
+        UserIdentity ephemeralUser = UserIdentity.createEphemeralUserIdent(user, remoteHost);
+        authenticate(context, ephemeralUser, authResponse);
+        return ephemeralUser;
+    }
+
+    /**
      * Some special Authentication Methods need to pass more information, and authMoreDataPacket is a unified interface.
      * <a href="https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_auth_more_data.html">...</a>
      */

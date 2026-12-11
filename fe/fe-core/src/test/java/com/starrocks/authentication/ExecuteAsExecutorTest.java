@@ -338,20 +338,12 @@ public class ExecuteAsExecutorTest {
 
     @Test
     public void testExecuteAsFromASecurityIntegrationKeepsItsGroupProviders() throws Exception {
-        ConnectContext context = new ConnectContext();
-        groupProvider("own_provider", Map.of("u1", Set.of("own_group")));
-        createUser("u1", Map.of("group_provider", "own_provider"));
-        createUser("impersonate_user", Map.of());
-        Map<String, String> properties = new HashMap<>();
-        properties.put("type", "AUTHENTICATION_LDAP_SIMPLE");
-        properties.put("group_provider", "ldap_group_provider");
-        authenticationMgr.replayCreateSecurityIntegration("ldap", properties);
+        assertExecuteAsKeepsTheGroupProvidersOfTheIntegration("AUTHENTICATION_LDAP_SIMPLE", "ldap");
+    }
 
-        AuthenticationHandler.authenticate(context, "impersonate_user", "%", MysqlPassword.EMPTY_PASSWORD);
-        context.setSecurityIntegration("ldap");
-        ExecuteAsExecutor.execute(new ExecuteAsStmt(new UserIdentity("u1", "%"), false), context);
-        // the integration of the session decides, whatever the property of the target says
-        Assertions.assertEquals(Set.of("group1"), context.getGroups());
+    @Test
+    public void testExecuteAsFromAKerberosIntegrationSessionKeepsItsGroupProviders() throws Exception {
+        assertExecuteAsKeepsTheGroupProvidersOfTheIntegration("kerberos", "krb");
     }
 
     private void groupProvider(String name, Map<String, Set<String>> groups) {
@@ -367,5 +359,23 @@ public class ExecuteAsExecutorTest {
                 NodePosition.ZERO);
         Analyzer.analyze(stmt, new ConnectContext());
         authenticationMgr.createUser(stmt);
+    }
+
+    private void assertExecuteAsKeepsTheGroupProvidersOfTheIntegration(String type, String integrationName)
+            throws Exception {
+        ConnectContext context = new ConnectContext();
+        groupProvider("own_provider", Map.of("u1", Set.of("own_group")));
+        createUser("u1", Map.of("group_provider", "own_provider"));
+        createUser("impersonate_user", Map.of());
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", type);
+        properties.put("group_provider", "ldap_group_provider");
+        authenticationMgr.replayCreateSecurityIntegration(integrationName, properties);
+
+        AuthenticationHandler.authenticate(context, "impersonate_user", "%", MysqlPassword.EMPTY_PASSWORD);
+        context.setSecurityIntegration(integrationName);
+        ExecuteAsExecutor.execute(new ExecuteAsStmt(new UserIdentity("u1", "%"), false), context);
+        // the integration of the session decides, whatever the property of the target says
+        Assertions.assertEquals(Set.of("group1"), context.getGroups());
     }
 }

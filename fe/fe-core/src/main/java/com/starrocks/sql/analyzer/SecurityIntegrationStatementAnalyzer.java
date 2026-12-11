@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.SecurityIntegration;
 import com.starrocks.authentication.SecurityIntegrationFactory;
+import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AstVisitor;
@@ -52,12 +53,21 @@ public class SecurityIntegrationStatementAnalyzer {
 
             SecurityIntegrationFactory.checkSecurityIntegrationIsSupported(securityIntegrationType);
 
+            AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
+            if (AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(securityIntegrationType)) {
+                for (SecurityIntegration integration : authenticationMgr.getAllSecurityIntegrations()) {
+                    if (AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(integration.getType())) {
+                        throw new SemanticException("a security integration of type kerberos already exists: '"
+                                + integration.getName() + "'");
+                    }
+                }
+            }
+
             SecurityIntegration securityIntegration =
                     SecurityIntegrationFactory.createSecurityIntegration(statement.getName(), statement.getPropertyMap());
             Preconditions.checkNotNull(securityIntegration);
             securityIntegration.checkProperty();
 
-            AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
             if (authenticationMgr.getSecurityIntegration(statement.getName()) != null) {
                 throw new SemanticException("security integration '" + statement.getName() + "' already exists");
             }
