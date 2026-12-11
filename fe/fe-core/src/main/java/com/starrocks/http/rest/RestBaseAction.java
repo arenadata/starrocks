@@ -193,16 +193,15 @@ public class RestBaseAction extends BaseAction {
         Set<String> prevGroups = ctx.getGroups();
         String prevUserName = ctx.getQualifiedUser();
 
+        // the groups of the user as the mysql login has them; found before the context changes, so a refused
+        // login leaves the context of the earlier request whole
+        Set<String> groups = negotiated != null ? groupsOf(negotiated) : Set.of();
+
         ctx.setCurrentUserIdentity(currentUser);
         ctx.setCurrentRoleIds(currentUser);
-        if (negotiated != null) {
-            // the groups of the user and the roles bound to them, as the mysql login has them
-            ctx.setGroups(groupsOf(negotiated));
-            ctx.setCurrentRoleIds(currentUser, ctx.getGroups());
-        } else {
-            // the context lives as long as the channel: the groups of an earlier user of it must not count
-            ctx.setGroups(Set.of());
-        }
+        // the context lives as long as the channel: the groups of an earlier user of it must not count
+        ctx.setGroups(groups);
+        ctx.setCurrentRoleIds(currentUser, groups);
         ctx.setQualifiedUser(authInfo.fullUserName);
 
         if (ctx.isRegistered() && prevUserName != null && !prevUserName.equals(authInfo.fullUserName)) {

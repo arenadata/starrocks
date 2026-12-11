@@ -180,7 +180,7 @@ public final class KerberosHttpAuthenticator {
 
     /**
      * Authenticates the request by its Negotiate token; any failure is an {@link AccessDeniedException}.
-     * The user is the {@link KerberosLogin} of the principal. A request that names a user with
+     * The result carries the {@link KerberosLogin} of the principal. A request that names a user with
      * {@code doAs} or {@code user.name} is answered as the login of that name, once the principal is a
      * listed proxy.
      */
@@ -290,7 +290,7 @@ public final class KerberosHttpAuthenticator {
      */
     public static boolean isProxy(String sourcePrincipal) {
         int serviceSeparator = sourcePrincipal.indexOf('/');
-        String firstComponent = shortName(serviceSeparator < 0 ? sourcePrincipal
+        String firstComponent = KerberosLogin.userNameOf(serviceSeparator < 0 ? sourcePrincipal
                 : sourcePrincipal.substring(0, serviceSeparator));
         for (String entry : KerberosLoginManager.httpProxyUsers()) {
             if (entry.contains("@") ? entry.equals(sourcePrincipal) : entry.equals(firstComponent)) {
@@ -346,11 +346,5 @@ public final class KerberosHttpAuthenticator {
         String trimmed = Strings.nullToEmpty(header).trim();
         int space = trimmed.indexOf(' ');
         return space < 0 ? trimmed : trimmed.substring(0, space);
-    }
-
-    /** The principal without its realm. */
-    private static String shortName(String principal) {
-        int realmSeparator = principal.indexOf('@');
-        return realmSeparator < 0 ? principal : principal.substring(0, realmSeparator);
     }
 }

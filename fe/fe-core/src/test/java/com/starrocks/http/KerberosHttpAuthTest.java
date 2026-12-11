@@ -762,7 +762,8 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
         executeAsRoot("drop user bob");
         engroupsPutBobInEng();
         executeAsRoot("grant cluster_admin to external group eng");
-        String[] savedChain = kerberosIntegrationInChain(", \"group_provider\" = \"engroups\"");
+        String[] savedChain = kerberosIntegrationInChain(
+                ", \"group_provider\" = \"engroups\", \"permitted_groups\" = \"eng, managers\"");
         try {
             String[] savedGroupProvider = Config.group_provider;
             Config.group_provider = new String[] {};
@@ -800,6 +801,10 @@ public class KerberosHttpAuthTest extends StarRocksHttpTestCase {
             HttpResult page = get("/", bobToken(), null);
             Assertions.assertEquals(403, page.code(), page.body());
             Assertions.assertTrue(page.headers().get("Set-Cookie") == null, "no session for a refused user");
+            // the message carries names, so the page is not HTML
+            assertTrueStartsWith(page.headers().get("Content-Type"), "text/plain");
+            Assertions.assertTrue(page.body().contains(
+                    "user 'bob' is not in a group permitted by security integration 'krb' (groups: eng)"), page.body());
         } finally {
             Config.authentication_chain = savedChain;
         }

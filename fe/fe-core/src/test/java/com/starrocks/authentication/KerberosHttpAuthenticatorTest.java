@@ -578,7 +578,11 @@ public class KerberosHttpAuthenticatorTest {
         createUser("create user carol identified by 'pwd'");
         kerberosIntegration(true);
         srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
-        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol"));
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> authenticate("/system?doAs=carol"));
+        Assertions.assertTrue(e.getMessage().contains(
+                "no StarRocks user 'carol' identified with kerberos for principal knox/gw.example.com@EXAMPLE.COM"),
+                e.getMessage());
     }
 
     @Test
@@ -586,7 +590,11 @@ public class KerberosHttpAuthenticatorTest {
         Config.http_kerberos_proxyusers = "knox";
         kerberosIntegration(false);
         srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
-        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol"));
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> authenticate("/system?doAs=carol"));
+        Assertions.assertTrue(e.getMessage().contains(
+                "no StarRocks user 'carol' identified with kerberos for principal knox/gw.example.com@EXAMPLE.COM"),
+                e.getMessage());
     }
 
     @Test
@@ -594,7 +602,10 @@ public class KerberosHttpAuthenticatorTest {
         Config.http_kerberos_proxyusers = "knox";
         kerberosIntegration(true);
         srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
-        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/system?doAs=carol@EXAMPLE.COM"));
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> authenticate("/system?doAs=carol@EXAMPLE.COM"));
+        Assertions.assertTrue(e.getMessage().contains("no StarRocks user 'carol@EXAMPLE.COM' identified with kerberos "
+                + "for principal knox/gw.example.com@EXAMPLE.COM"), e.getMessage());
     }
 
     @Test
