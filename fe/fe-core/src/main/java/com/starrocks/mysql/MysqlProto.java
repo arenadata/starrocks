@@ -37,12 +37,12 @@ package com.starrocks.mysql;
 import com.google.common.base.Strings;
 import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationHandler;
+import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.AuthenticationProvider;
 import com.starrocks.authentication.AuthenticationProviderFactory;
 import com.starrocks.authentication.SecurityIntegration;
 import com.starrocks.authentication.UserAuthenticationInfo;
 import com.starrocks.common.Config;
-import com.starrocks.common.ConfigBase;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -330,18 +330,19 @@ public class MysqlProto {
             switchAuthPlugin = AuthPlugin.covertFromServerToClient(authInfo.getAuthPlugin());
             provider = AuthenticationProviderFactory.create(authInfo.getAuthPlugin(), authInfo.getAuthString());
         } else {
-            for (String authMechanism : Config.authentication_chain) {
-                if (authMechanism.equals(ConfigBase.AUTHENTICATION_CHAIN_MECHANISM_NATIVE)) {
-                    continue;
-                }
-
-                //Because we only support Security Integration of the same type, we use the first non-Native type here.
-                SecurityIntegration securityIntegration =
-                        GlobalStateMgr.getCurrentState().getAuthenticationMgr().getSecurityIntegration(authMechanism);
-                switchAuthPlugin = AuthPlugin.covertFromServerToClient(securityIntegration.getType());
-                provider = securityIntegration.getAuthenticationProvider();
-                break;
+            AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
+            // an integration of the chain answers a client that announced its plugin itself
+            SecurityIntegration securityIntegration = authenticationMgr.getIntegrationInChain(integration ->
+                    authPluginName.equalsIgnoreCase(AuthPlugin.covertFromServerToClient(integration.getType())));
+            if (securityIntegration == null) {
+                securityIntegration = authenticationMgr.getIntegrationInChain(integration ->
+                        !AuthPlugin.Server.MYSQL_NATIVE_PASSWORD.name().equalsIgnoreCase(integration.getType()));
             }
+            if (securityIntegration == null) {
+                return;
+            }
+            switchAuthPlugin = AuthPlugin.covertFromServerToClient(securityIntegration.getType());
+            provider = securityIntegration.getAuthenticationProvider();
         }
 
         if (provider == null) {

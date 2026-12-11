@@ -68,6 +68,12 @@ public class KerberosAuthenticationProvider implements AuthenticationProvider {
     }
 
     @Override
+    public byte[] authMoreDataPacket(ConnectContext context, String user, String host) throws AuthenticationException {
+        // a client that announced auth_gssapi_client itself waits for the SPN in an AuthMoreData packet
+        return authSwitchRequestPacket(context, user, host);
+    }
+
+    @Override
     public void authenticate(ConnectContext context, UserIdentity userIdentity, byte[] authResponse)
             throws AuthenticationException {
         if (integration) {

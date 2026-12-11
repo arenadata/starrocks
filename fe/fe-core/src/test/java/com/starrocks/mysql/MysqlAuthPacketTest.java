@@ -23,6 +23,7 @@ import com.starrocks.authentication.JWTAuthenticationProvider;
 import com.starrocks.authentication.JWTSecurityIntegration;
 import com.starrocks.authentication.SecurityIntegration;
 import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.qe.ConnectContext;
@@ -342,6 +343,154 @@ public class MysqlAuthPacketTest {
             Config.kerberos_principal = "starrocks/fe1.example.com@EXAMPLE.COM";
             Assertions.assertEquals("starrocks/fe1.example.com@EXAMPLE.COM", KerberosLoginManager.servicePrincipal());
         } finally {
+            Config.kerberos_principal = savedPrincipal;
+        }
+    }
+
+    /** Records what the channel sends and answers the next read with clientReply. */
+    private static void recordingChannel(List<byte[]> sent, byte[] clientReply) {
+        new MockUp<MysqlChannel>() {
+            @Mock
+            public void sendAndFlush(ByteBuffer packet) throws IOException {
+                byte[] copy = new byte[packet.remaining()];
+                packet.get(copy);
+                sent.add(copy);
+            }
+
+            @Mock
+            public ByteBuffer fetchOnePacket() throws IOException {
+                return ByteBuffer.wrap(clientReply);
+            }
+        };
+    }
+
+    /** An integration for every pair name, type, in a fresh AuthenticationMgr. */
+    private static void createIntegrations(String... namesAndTypes) throws DdlException {
+        AuthenticationMgr authenticationMgr = new AuthenticationMgr();
+        GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
+        for (int i = 0; i < namesAndTypes.length; i += 2) {
+            authenticationMgr.createSecurityIntegration(namesAndTypes[i],
+                    Map.of("type", namesAndTypes[i + 1]), true);
+        }
+    }
+
+    /** Config.authentication_chain set to the given entries. */
+    private static void chain(String... entries) {
+        Config.authentication_chain = entries;
+    }
+
+    @Test
+    public void testAnnouncedPluginOfALaterIntegrationIsKept() throws Exception {
+        String[] savedChain = Config.authentication_chain;
+        String savedPrincipal = Config.kerberos_principal;
+        try {
+            Config.kerberos_principal = "starrocks/fe1.example.com@EXAMPLE.COM";
+            chain("ldap", "krb", "native");
+            List<byte[]> sent = new ArrayList<>();
+            recordingChannel(sent, new byte[] {0x6E, 0x01});
+            createIntegrations("ldap", "authentication_ldap_simple", "krb", "kerberos");
+
+            MysqlAuthPacket authPacket =
+                    buildPacket("alice", new byte[0], AuthPlugin.Client.AUTH_GSSAPI_CLIENT);
+            MysqlProto.switchAuthPlugin(authPacket, new ConnectContext());
+
+            Assertions.assertEquals("auth_gssapi_client", authPacket.getPluginName());
+            // AuthMoreData with the SPN, for the client that announced the plugin itself
+            Assertions.assertArrayEquals(concat(new byte[] {0x01},
+                    "starrocks/fe1.example.com@EXAMPLE.COM".getBytes(StandardCharsets.UTF_8), new byte[] {0}),
+                    sent.get(0));
+        } finally {
+            Config.authentication_chain = savedChain;
+            Config.kerberos_principal = savedPrincipal;
+        }
+    }
+
+    @Test
+    public void testAnnouncedPluginOfTheFirstIntegrationIsKept() throws Exception {
+        String[] savedChain = Config.authentication_chain;
+        String savedPrincipal = Config.kerberos_principal;
+        try {
+            chain("krb", "ldap", "native");
+            List<byte[]> sent = new ArrayList<>();
+            recordingChannel(sent, new byte[0]);
+            createIntegrations("krb", "kerberos", "ldap", "authentication_ldap_simple");
+
+            MysqlAuthPacket authPacket = buildPacket("alice", "carol".getBytes(StandardCharsets.UTF_8),
+                    AuthPlugin.Client.MYSQL_CLEAR_PASSWORD);
+            MysqlProto.switchAuthPlugin(authPacket, new ConnectContext());
+
+            Assertions.assertEquals("mysql_clear_password", authPacket.getPluginName());
+            Assertions.assertTrue(sent.isEmpty());
+        } finally {
+            Config.authentication_chain = savedChain;
+            Config.kerberos_principal = savedPrincipal;
+        }
+    }
+
+    @Test
+    public void testDefaultPluginSwitchesToTheFirstIntegration() throws Exception {
+        String[] savedChain = Config.authentication_chain;
+        String savedPrincipal = Config.kerberos_principal;
+        try {
+            Config.kerberos_principal = "starrocks/fe1.example.com@EXAMPLE.COM";
+            chain("krb", "ldap", "native");
+            List<byte[]> sent = new ArrayList<>();
+            recordingChannel(sent, new byte[] {0x6E, 0x01});
+            createIntegrations("krb", "kerberos", "ldap", "authentication_ldap_simple");
+
+            MysqlAuthPacket authPacket =
+                    buildPacket("alice", new byte[20], AuthPlugin.Client.MYSQL_NATIVE_PASSWORD);
+            MysqlProto.switchAuthPlugin(authPacket, new ConnectContext());
+
+            Assertions.assertEquals("auth_gssapi_client", authPacket.getPluginName());
+            Assertions.assertEquals((byte) 0xFE, sent.get(0)[0]);
+        } finally {
+            Config.authentication_chain = savedChain;
+            Config.kerberos_principal = savedPrincipal;
+        }
+    }
+
+    @Test
+    public void testSingleIntegrationChainAnswersTheAnnouncedPlugin() throws Exception {
+        String[] savedChain = Config.authentication_chain;
+        String savedPrincipal = Config.kerberos_principal;
+        try {
+            Config.kerberos_principal = "starrocks/fe1.example.com@EXAMPLE.COM";
+            chain("krb", "native");
+            List<byte[]> sent = new ArrayList<>();
+            recordingChannel(sent, new byte[] {0x6E, 0x01});
+            createIntegrations("krb", "kerberos");
+
+            MysqlAuthPacket authPacket =
+                    buildPacket("alice", new byte[0], AuthPlugin.Client.AUTH_GSSAPI_CLIENT);
+            MysqlProto.switchAuthPlugin(authPacket, new ConnectContext());
+
+            Assertions.assertEquals("auth_gssapi_client", authPacket.getPluginName());
+            Assertions.assertEquals((byte) 0x01, sent.get(0)[0]);
+        } finally {
+            Config.authentication_chain = savedChain;
+            Config.kerberos_principal = savedPrincipal;
+        }
+    }
+
+    @Test
+    public void testChainEntryWithoutIntegrationIsPassedOver() throws Exception {
+        String[] savedChain = Config.authentication_chain;
+        String savedPrincipal = Config.kerberos_principal;
+        try {
+            Config.kerberos_principal = "starrocks/fe1.example.com@EXAMPLE.COM";
+            Config.authentication_chain = new String[] {"ghost", "krb", "native"};
+            List<byte[]> sent = new ArrayList<>();
+            recordingChannel(sent, new byte[] {0x6E, 0x01});
+            createIntegrations("krb", "kerberos");
+
+            MysqlAuthPacket authPacket =
+                    buildPacket("alice", new byte[20], AuthPlugin.Client.MYSQL_NATIVE_PASSWORD);
+            MysqlProto.switchAuthPlugin(authPacket, new ConnectContext());
+
+            Assertions.assertEquals("auth_gssapi_client", authPacket.getPluginName());
+        } finally {
+            Config.authentication_chain = savedChain;
             Config.kerberos_principal = savedPrincipal;
         }
     }

@@ -63,6 +63,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.security.auth.Subject;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -232,6 +233,57 @@ public class KerberosSecurityIntegrationTest {
         Assertions.assertEquals("alice/admin", ctx.getCurrentUserIdentity().getUser());
     }
 
+    @Test
+    public void testClientAnnouncingThePluginGetsTheSpnAndLogsIn() throws Exception {
+        Config.authentication_chain = new String[] {"ldap", "krb", "native"};
+        List<byte[]> sent = new ArrayList<>();
+        AtomicReference<byte[]> token = new AtomicReference<>();
+        new MockUp<MysqlChannel>() {
+            @Mock
+            public void sendAndFlush(ByteBuffer packet) {
+                byte[] copy = new byte[packet.remaining()];
+                packet.get(copy);
+                sent.add(copy);
+            }
+
+            @Mock
+            public ByteBuffer fetchOnePacket() throws Exception {
+                // the first token is answered once
+                if (token.get() != null) {
+                    return null;
+                }
+                // AuthMoreData: 0x01, then the SPN up to its NUL
+                byte[] packet = sent.get(0);
+                int spnEnd = 1;
+                while (packet[spnEnd] != 0) {
+                    spnEnd++;
+                }
+                byte[] firstToken = new GssClient("alice", false,
+                        new String(packet, 1, spnEnd - 1, StandardCharsets.UTF_8)).firstToken();
+                token.set(firstToken);
+                return ByteBuffer.wrap(firstToken);
+            }
+        };
+        // a spied EditLog and a fresh AuthenticationMgr, as in drive
+        freshAuthenticationManager();
+        createIntegration("ldap", "authentication_ldap_simple");
+        createIntegration("krb", "kerberos");
+
+        MysqlAuthPacket authPacket = buildGssPacket("alice", new byte[0]);
+        ConnectContext ctx = new ConnectContext();
+        MysqlProto.switchAuthPlugin(authPacket, ctx);
+
+        Assertions.assertEquals((byte) 0x01, sent.get(0)[0]);
+        Assertions.assertEquals("auth_gssapi_client", authPacket.getPluginName());
+        Assertions.assertArrayEquals(token.get(), authPacket.getAuthResponse());
+
+        // as MysqlProto.negotiate does: an integration is tried only for the plugin the context announces
+        ctx.setAuthPlugin(authPacket.getPluginName());
+        AuthenticationHandler.authenticate(ctx, "alice", null, authPacket.getAuthResponse());
+        Assertions.assertTrue(ctx.getCurrentUserIdentity().isEphemeral());
+        Assertions.assertEquals("alice", ctx.getCurrentUserIdentity().getUser());
+    }
+
     /** The properties of a security integration of type kerberos plus the given key-value pairs. */
     private static Map<String, String> integrationProperties(String... keysAndValues) {
         Map<String, String> properties = new HashMap<>();
@@ -328,6 +380,10 @@ public class KerberosSecurityIntegrationTest {
         private final GSSContext context;
 
         GssClient(String principal, boolean mutual) throws Exception {
+            this(principal, mutual, SERVICE_PRINCIPAL);
+        }
+
+        GssClient(String principal, boolean mutual, String servicePrincipal) throws Exception {
             Krb5LoginModule krb5 = new Krb5LoginModule();
             subject = new Subject();
             Map<String, Object> options = new HashMap<>();
@@ -343,7 +399,7 @@ public class KerberosSecurityIntegrationTest {
 
             context = Subject.doAs(subject, (PrivilegedExceptionAction<GSSContext>) () -> {
                 GSSContext gss = GSSManager.getInstance().createContext(
-                        GSSManager.getInstance().createName(SERVICE_PRINCIPAL, GSSName.NT_USER_NAME),
+                        GSSManager.getInstance().createName(servicePrincipal, GSSName.NT_USER_NAME),
                         new Oid("1.2.840.113554.1.2.2"), null, GSSContext.DEFAULT_LIFETIME);
                 gss.requestMutualAuth(mutual);
                 return gss;
