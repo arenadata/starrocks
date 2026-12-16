@@ -17,6 +17,7 @@ package com.starrocks.authentication;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.security.KerberosLoginManager;
 import com.starrocks.mysql.MysqlAuthPacket;
 import com.starrocks.mysql.MysqlCapability;
@@ -27,7 +28,9 @@ import com.starrocks.mysql.NegotiateState;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.persist.EditLog;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.StatementBase;
@@ -63,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.security.auth.Subject;
 
@@ -83,6 +87,9 @@ public class KerberosSecurityIntegrationTest {
     private static final Map<String, String> GROUP_FILES = new HashMap<>();
 
     private final List<byte[]> serverSent = new ArrayList<>();
+
+    /** The scheduler ExecuteEnv answers in the current test; a fresh one, as a running FE holds one */
+    private ConnectScheduler scheduler;
 
     private String[] savedChain;
     private String[] savedGroupProvider;
@@ -194,7 +201,8 @@ public class KerberosSecurityIntegrationTest {
         fileGroupProvider("engroups", "eng: alice");
         fileGroupProvider("acct", "acctgroup: sr_alice");
         Config.group_provider = new String[] {};
-        ConnectContext ctx = new ConnectContext();
+        freshScheduler();
+        ConnectContext ctx = registeredConnection(1, "alice");
         MysqlProto.NegotiateResult result = drive("create user sr_alice identified with kerberos as 'alice@EXAMPLE.COM' "
                 + "properties (\"group_provider\" = \"acct\")", "alice", new GssClient("alice", false).firstToken(), ctx,
                 integrationProperties("group_provider", "engroups", "permitted_groups", "managers"));
@@ -202,6 +210,7 @@ public class KerberosSecurityIntegrationTest {
         Assertions.assertEquals(new UserIdentity("sr_alice", "%"), ctx.getCurrentUserIdentity());
         Assertions.assertEquals("native", ctx.getSecurityIntegration());
         Assertions.assertEquals(Set.of("acctgroup"), ctx.getGroups());
+        scheduler.unregisterConnection(ctx);
 
         // the principal pinned to several accounts names none of them
         Assertions.assertEquals(NegotiateState.AUTHENTICATION_FAILED, drive(
@@ -215,6 +224,36 @@ public class KerberosSecurityIntegrationTest {
         Assertions.assertEquals(NegotiateState.AUTHENTICATION_FAILED, drive(
                 "create user sr_alice identified with kerberos as 'alice@EXAMPLE.COM'",
                 "alice", new GssClient("alice", false).firstToken(), new ConnectContext(), null).state());
+    }
+
+    @Test
+    public void testAccountEnteredByTheNameOfThePrincipalIsCountedForTheAccount() throws Exception {
+        freshScheduler();
+        String account = "create user sr_alice identified with kerberos as 'alice@EXAMPLE.COM' "
+                + "properties (\"max_user_connections\" = \"1\")";
+
+        // the connection is registered under the typed name before the authentication, as AcceptListener does
+        ConnectContext first = registeredConnection(1, "alice");
+        MysqlProto.NegotiateResult result = drive(account, "alice", new GssClient("alice", false).firstToken(), first,
+                integrationProperties());
+        Assertions.assertEquals(NegotiateState.OK, result.state(), first.getState().getErrorMessage());
+        Assertions.assertEquals(1, connectionsOf("sr_alice"));
+        Assertions.assertEquals(0, connectionsOf("alice"));
+
+        // the limit of the account holds for a login that enters it by the name of its principal
+        ConnectContext second = registeredConnection(2, "alice");
+        result = drive(account, "alice", new GssClient("alice", false).firstToken(), second, integrationProperties());
+        Assertions.assertEquals(NegotiateState.AUTHENTICATION_FAILED, result.state());
+        Assertions.assertEquals(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS, second.getState().getErrorCode());
+        Assertions.assertEquals(1, connectionsOf("sr_alice"));
+        // the refused connection is counted under the typed name until it closes
+        Assertions.assertEquals(1, connectionsOf("alice"));
+
+        scheduler.unregisterConnection(second);
+        Assertions.assertEquals(0, connectionsOf("alice"));
+        Assertions.assertEquals(1, connectionsOf("sr_alice"));
+        scheduler.unregisterConnection(first);
+        Assertions.assertEquals(0, connectionsOf("sr_alice"));
     }
 
     @Test
@@ -305,6 +344,34 @@ public class KerberosSecurityIntegrationTest {
         GlobalStateMgr.getCurrentState().setEditLog(editLog);
         AuthenticationMgr authenticationMgr = new AuthenticationMgr();
         GlobalStateMgr.getCurrentState().setAuthenticationMgr(authenticationMgr);
+    }
+
+    /** A fresh connection scheduler for the current test, the one ExecuteEnv hands out in a running FE. */
+    private void freshScheduler() {
+        scheduler = new ConnectScheduler(1000);
+        new MockUp<ExecuteEnv>() {
+            @Mock
+            public ConnectScheduler getScheduler() {
+                return scheduler;
+            }
+        };
+    }
+
+    /** A connection registered under a user name, as AcceptListener registers it before the authentication. */
+    private ConnectContext registeredConnection(int connectionId, String user) {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        ctx.setConnectionId(connectionId);
+        ctx.setQualifiedUser(user);
+        Assertions.assertTrue(scheduler.registerConnection(ctx).first);
+        return ctx;
+    }
+
+    /** Connections the scheduler counts for the user name. */
+    private int connectionsOf(String user) {
+        Map<String, AtomicInteger> counts = Deencapsulation.getField(scheduler, "connCountByUser");
+        AtomicInteger count = counts.get(user);
+        return count == null ? 0 : count.get();
     }
 
     private static void createIntegration(String name, String type) throws DdlException {

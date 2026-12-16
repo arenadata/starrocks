@@ -169,6 +169,8 @@ public class MysqlProto {
     }
 
     public static NegotiateResult authenticate(ConnectContext context, MysqlAuthPacket authPacket) throws IOException {
+        // the connection is counted under the name the client typed
+        String registeredUser = context.getQualifiedUser();
         try {
             AuthenticationHandler.authenticate(context, authPacket.getUser(), context.getMysqlChannel().getRemoteIp(),
                     authPacket.getAuthResponse());
@@ -183,6 +185,21 @@ public class MysqlProto {
 
             sendResponsePacket(context);
             return new NegotiateResult(authPacket, NegotiateState.AUTHENTICATION_FAILED);
+        }
+
+        // the login may enter an account of another name, as a kerberos account pinned to the principal: the
+        // connection is then counted for that account
+        if (registeredUser != null && !registeredUser.equals(context.getQualifiedUser())) {
+            Pair<Boolean, String> userChangeResult = ExecuteEnv.getInstance().getScheduler()
+                    .onUserChanged(context, registeredUser, context.getQualifiedUser());
+            if (!userChangeResult.first) {
+                // the connection stays counted under the typed name until it closes
+                context.setQualifiedUser(registeredUser);
+                context.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
+                context.getState().setError(userChangeResult.second);
+                sendResponsePacket(context);
+                return new NegotiateResult(authPacket, NegotiateState.AUTHENTICATION_FAILED);
+            }
         }
 
         // set database
