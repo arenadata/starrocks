@@ -76,7 +76,7 @@ public class UserProperty {
 
     // null when the property is not set, so that Gson writes no field into the image
     @SerializedName(value = "ugp")
-    private List<String> groupProvider;
+    private volatile List<String> groupProvider;
 
     public void update(String userName, List<Pair<String, String>> properties) throws DdlException {
         AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
@@ -215,7 +215,8 @@ public class UserProperty {
     }
 
     public List<String> getGroupProvider() {
-        return groupProvider == null ? List.of() : List.copyOf(groupProvider);
+        List<String> names = groupProvider;
+        return names == null ? List.of() : List.copyOf(names);
     }
 
     // check the session variable

@@ -747,8 +747,11 @@ public class AuthenticationMgr {
      */
     public List<String> getGroupProviderNamesForUser(UserIdentity user) {
         UserProperty userProperty = userNameToProperty.get(user.getUser());
-        if (userProperty != null && !userProperty.getGroupProvider().isEmpty()) {
-            return userProperty.getGroupProvider();
+        if (userProperty != null) {
+            List<String> names = userProperty.getGroupProvider();
+            if (!names.isEmpty()) {
+                return names;
+            }
         }
         return List.of(Config.group_provider);
     }
