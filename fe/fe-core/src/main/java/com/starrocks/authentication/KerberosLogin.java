@@ -26,7 +26,8 @@ import java.util.Set;
 /**
  * The user a kerberos principal logs in as: the account bound to the principal, or an ephemeral user of
  * the security integration of type kerberos that has a place in the authentication chain. A login under
- * an account has no integration.
+ * an account has no integration. The integration takes only a name that no account has: an account
+ * decides for its name from whichever host the request comes.
  */
 public record KerberosLogin(UserIdentity user, SecurityIntegration integration) {
 
@@ -37,8 +38,9 @@ public record KerberosLogin(UserIdentity user, SecurityIntegration integration) 
     }
 
     /**
-     * The login of the principal from the remote host, or null when it has none: an account of the name
-     * of the principal is not bound to it, or no integration of the chain takes the name.
+     * The login of the principal from the remote host, or null when it has none: no account bound to the
+     * principal accepts logins from the host, the name of the principal belongs to an account it is not
+     * bound to, or no integration of the chain takes the name.
      */
     public static KerberosLogin ofPrincipal(String principal, String remoteHost) throws AuthenticationException {
         AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
@@ -49,20 +51,21 @@ public record KerberosLogin(UserIdentity user, SecurityIntegration integration) 
             return new KerberosLogin(account.getKey(), null);
         }
 
-        Set<String> pinnedUsers = authenticationMgr.getUsersPinnedToPrincipal(principal, remoteHost);
+        Set<String> pinnedUsers = authenticationMgr.getUsersPinnedToPrincipal(principal);
         if (pinnedUsers.size() > 1) {
             throw new AuthenticationException(
                     "principal " + principal + " is pinned to several StarRocks users " + pinnedUsers);
         }
         if (pinnedUsers.size() == 1) {
+            // the pinned account is entered by its name, and only from a host it accepts
             account = resolveAccount(pinnedUsers.iterator().next(), remoteHost);
             return account != null && isBoundTo(account, principal)
                     ? new KerberosLogin(account.getKey(), null) : null;
         }
 
-        // an account of the name that is not bound to the principal keeps the name from the integration
-        if (authenticationMgr.getBestMatchedUserIdentity(userName, remoteHost) != null
-                || !FeNameFormat.isUserName(userName)) {
+        // a name that belongs to an account keeps its name from the integration, whichever host the
+        // account accepts
+        if (authenticationMgr.doesUserNameExist(userName) || !FeNameFormat.isUserName(userName)) {
             return null;
         }
         SecurityIntegration integration = authenticationMgr.getKerberosIntegrationInChain();
@@ -74,8 +77,9 @@ public record KerberosLogin(UserIdentity user, SecurityIntegration integration) 
 
     /**
      * The login of the user name a gateway asserts for an authenticated principal: the kerberos account
-     * of the name, or a user of the integration when the name has no account; null for an account of
-     * another type and when nothing takes the name.
+     * of the name that accepts logins from the host, or a user of the integration when no account has
+     * the name; null when an account of the name refuses the host or is of another type, and when
+     * nothing takes the name.
      */
     public static KerberosLogin ofUserName(String userName, String remoteHost) {
         AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
@@ -85,7 +89,8 @@ public record KerberosLogin(UserIdentity user, SecurityIntegration integration) 
             return isKerberosAccount(account) ? new KerberosLogin(account.getKey(), null) : null;
         }
         SecurityIntegration integration = authenticationMgr.getKerberosIntegrationInChain();
-        if (integration == null || !FeNameFormat.isUserName(userName)) {
+        if (integration == null || !FeNameFormat.isUserName(userName)
+                || authenticationMgr.doesUserNameExist(userName)) {
             return null;
         }
         return new KerberosLogin(UserIdentity.createEphemeralUserIdent(userName, remoteHost), integration);

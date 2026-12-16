@@ -609,12 +609,23 @@ public class KerberosHttpAuthenticatorTest {
     }
 
     @Test
-    public void testGatewayNameIsFreeFromAHostTheAccountDoesNotAccept() throws Exception {
+    public void testTicketOfAnAccountThatRejectsTheClientHostIsRefused() throws Exception {
+        // the account decides for its name from any host; the integration does not take the name over
+        createUser("create user carol@'10.%' identified with kerberos");
+        kerberosIntegration(true);
+        srcPrincipal = "carol@EXAMPLE.COM";
+        Assertions.assertThrows(AccessDeniedException.class, () -> authenticate("/"));
+    }
+
+    @Test
+    public void testGatewayNameOfAnAccountThatRejectsTheGatewayHostIsRefused() throws Exception {
         Config.http_kerberos_proxyusers = "knox";
         createUser("create user carol@'10.%' identified with kerberos");
         kerberosIntegration(true);
         srcPrincipal = "knox/gw.example.com@EXAMPLE.COM";
-        Assertions.assertTrue(authenticate("/system?doAs=carol").isEphemeral());
+        AccessDeniedException e = Assertions.assertThrows(AccessDeniedException.class,
+                () -> authenticate("/system?doAs=carol"));
+        Assertions.assertTrue(e.getMessage().contains("no StarRocks user 'carol' identified with kerberos"), e.getMessage());
     }
 
     @Test

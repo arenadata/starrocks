@@ -214,11 +214,21 @@ public class AuthenticationMgr {
         }
     }
 
+    /** True when an account of the user name exists, whichever host it accepts logins from. */
+    public boolean doesUserNameExist(String userName) {
+        try {
+            readLock();
+            return userToAuthenticationInfo.values().stream().anyMatch(info -> info.matchUser(userName));
+        } finally {
+            readUnlock();
+        }
+    }
+
     /**
      * Names of the users whose kerberos account is pinned to the principal ({@code IDENTIFIED WITH
-     * kerberos AS 'principal'}) and accepts logins from the remote host.
+     * kerberos AS 'principal'}), whichever host the account accepts logins from.
      */
-    public Set<String> getUsersPinnedToPrincipal(String principal, String remoteHost) {
+    public Set<String> getUsersPinnedToPrincipal(String principal) {
         Set<String> users = new HashSet<>();
         try {
             readLock();
@@ -226,8 +236,7 @@ public class AuthenticationMgr {
                 UserAuthenticationInfo info = entry.getValue();
                 if (!AuthPlugin.Server.KERBEROS.name().equalsIgnoreCase(info.getAuthPlugin())
                         || info.getAuthString() == null || info.getAuthString().isEmpty()
-                        || !principal.equals(info.getAuthString())
-                        || !match(entry.getKey().getUser(), remoteHost, entry.getKey().isDomain(), info)) {
+                        || !principal.equals(info.getAuthString())) {
                     continue;
                 }
                 users.add(entry.getKey().getUser());

@@ -155,12 +155,27 @@ public class KerberosLoginTest {
     }
 
     @Test
-    public void testAccountOfAnotherHostDoesNotKeepTheName() throws Exception {
+    public void testAccountOfAnotherHostKeepsItsName() throws Exception {
         createUser("create user alice@'10.%' identified with kerberos");
         kerberosIntegration(true);
-        KerberosLogin login = KerberosLogin.ofPrincipal("alice@EXAMPLE.COM", HOST);
-        Assertions.assertTrue(login.user().isEphemeral());
-        Assertions.assertEquals("alice", login.user().getUser());
+        // the account decides for its name, from whichever host the request comes
+        Assertions.assertNull(KerberosLogin.ofPrincipal("alice@EXAMPLE.COM", HOST));
+        Assertions.assertNull(KerberosLogin.ofUserName("alice", HOST));
+    }
+
+    @Test
+    public void testAccountOfAnotherHostAndTypeKeepsItsName() throws Exception {
+        createUser("create user alice@'10.%' identified by 'pwd'");
+        kerberosIntegration(true);
+        Assertions.assertNull(KerberosLogin.ofPrincipal("alice@EXAMPLE.COM", HOST));
+        Assertions.assertNull(KerberosLogin.ofUserName("alice", HOST));
+    }
+
+    @Test
+    public void testPrincipalPinnedToAnAccountOfAnotherHostIsRefused() throws Exception {
+        createUser("create user sr_alice@'10.%' identified with kerberos as 'alice@EXAMPLE.COM'");
+        kerberosIntegration(true);
+        Assertions.assertNull(KerberosLogin.ofPrincipal("alice@EXAMPLE.COM", HOST));
     }
 
     @Test
