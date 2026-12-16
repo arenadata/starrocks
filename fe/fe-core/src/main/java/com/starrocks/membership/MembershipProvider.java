@@ -59,6 +59,21 @@ public interface MembershipProvider extends AutoCloseable {
     /** Desired FE members. Empty means unknown: the reconciler never drops FEs. */
     Optional<Set<FrontendSpec>> expectedFrontends() throws MembershipException;
 
+    /**
+     * True when {@link #expectedFrontends()} is the desired set the join API must enforce: the
+     * leader refuses to register a frontend that is not listed. A provider whose set is a presence
+     * registry of already ready members must return false: a joining node is never in it, and
+     * gating on it would lock out every join after the first member became ready.
+     * <p>
+     * Security note: a provider returning false leaves the frontend join guarded by the shared
+     * token alone. Any node holding that token — a compute node needs it for heartbeats — can then
+     * register itself as a frontend; providers without a desired set cannot check anything. This
+     * is the accepted posture until such a provider exists.
+     */
+    default boolean gatesFrontendJoins() {
+        return false;
+    }
+
     /** Desired CN members. Empty means unknown: the reconciler never adds or drops CNs. */
     Optional<Set<ComputeNodeSpec>> expectedComputeNodes() throws MembershipException;
 
