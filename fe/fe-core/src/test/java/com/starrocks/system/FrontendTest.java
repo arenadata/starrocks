@@ -37,4 +37,25 @@ public class FrontendTest {
         boolean needSync = fe.handleHbResponse(hbResponse, true);
         Assertions.assertTrue(needSync);
     }
+
+    @Test
+    public void testAliveGenerationTracksOnlyLocalRecovery() {
+        Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, "name", "testHost", 1110);
+        Assertions.assertEquals(0, fe.getAliveGeneration());
+
+        fe.handleHbResponse(okHeartbeat(fe), true);
+        Assertions.assertTrue(fe.isAlive());
+        Assertions.assertEquals(0, fe.getAliveGeneration());
+
+        fe.setAlive(false);
+        fe.handleHbResponse(okHeartbeat(fe), false);
+        Assertions.assertEquals(1, fe.getAliveGeneration());
+        fe.handleHbResponse(okHeartbeat(fe), false);
+        Assertions.assertEquals(1, fe.getAliveGeneration());
+    }
+
+    private static FrontendHbResponse okHeartbeat(Frontend fe) {
+        return new FrontendHbResponse(fe.getNodeName(), 9030, 9020, 1, System.currentTimeMillis(),
+                1, "test", 0.5f, 1, null);
+    }
 }

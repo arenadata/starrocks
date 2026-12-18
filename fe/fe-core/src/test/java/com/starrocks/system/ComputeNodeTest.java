@@ -185,6 +185,36 @@ public class ComputeNodeTest {
         }
     }
 
+    @Test
+    public void testAliveGenerationTracksOnlyLocalRecovery() {
+        ComputeNode node = new ComputeNode(1001, "host", 9050);
+        Assertions.assertEquals(0, node.getAliveGeneration());
+
+        node.handleHbResponse(okHeartbeat(node), true);
+        Assertions.assertTrue(node.isAlive());
+        Assertions.assertEquals(0, node.getAliveGeneration());
+
+        node.setAlive(false);
+        node.handleHbResponse(okHeartbeat(node), false);
+        Assertions.assertEquals(1, node.getAliveGeneration());
+        node.handleHbResponse(okHeartbeat(node), false);
+        Assertions.assertEquals(1, node.getAliveGeneration());
+
+        node.handleHbResponse(new BackendHbResponse(node.getId(), TStatusCode.SHUTDOWN, "draining"), false);
+        Assertions.assertFalse(node.isAlive());
+        Assertions.assertEquals(1, node.getAliveGeneration());
+        node.handleHbResponse(new BackendHbResponse(node.getId(), TStatusCode.SHUTDOWN, "draining"), false);
+        Assertions.assertEquals(1, node.getAliveGeneration());
+
+        node.handleHbResponse(okHeartbeat(node), false);
+        Assertions.assertEquals(2, node.getAliveGeneration());
+    }
+
+    private static BackendHbResponse okHeartbeat(ComputeNode node) {
+        return new BackendHbResponse(node.getId(), node.getBePort(), node.getHttpPort(), node.getBrpcPort(),
+                node.getStarletPort(), System.currentTimeMillis(), node.getVersion(), node.getCpuCores(), 0);
+    }
+
     private BackendHbResponse generateReplayResponse(BackendHbResponse response) {
         return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(response), BackendHbResponse.class);
     }

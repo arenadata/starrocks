@@ -101,15 +101,37 @@ drop_my_self()
     done
 }
 
+# membership mode: when enabled (env MEMBERSHIP_ENABLED=true), the entrypoint skips its legacy SQL
+# self-registration (add_self) and lets the MembershipReconciler register this compute node from the
+# desired StatefulSet replicas. cn.conf cannot carry fe_membership_provider, so there is no conf
+# autodetection here: the env variable is the only switch. The service name argument is only needed
+# by the legacy path.
+MEMBERSHIP_ENABLED=`resolve_membership_gate "$CN_CONFIG" "false"` || exit $?
+
+if [[ "x$MEMBERSHIP_ENABLED" == "xtrue" && "x$KUBE_STARROCKS_MULTI_WAREHOUSE" != "x" \
+      && "x$KUBE_STARROCKS_MULTI_WAREHOUSE" != "xdefault_warehouse" ]] ; then
+    log_stderr "KUBE_STARROCKS_MULTI_WAREHOUSE ('$KUBE_STARROCKS_MULTI_WAREHOUSE') is not supported when membership is enabled: the warehouse must already exist and the MembershipReconciler registers compute nodes into the default warehouse"
+    exit 1
+fi
+
 svc_name=$1
-if [[ "x$svc_name" == "x" ]] ; then
+if [[ "x$svc_name" == "x" && "x$MEMBERSHIP_ENABLED" != "xtrue" ]] ; then
     echo "Need a required parameter!"
     echo "  Example: $0 <fe_service_name>"
     exit 1
 fi
 
-collect_env_info
-add_self $svc_name || exit $?
+if [[ "x$MEMBERSHIP_ENABLED" == "xtrue" ]] ; then
+    log_stderr "membership mode enabled, skip SQL self-registration; the MembershipReconciler registers this compute node from the desired statefulset replicas"
+else
+    if [[ "x$svc_name" == "x" ]] ; then
+        echo "Need a required parameter!"
+        echo "  Example: $0 <fe_service_name>"
+        exit 1
+    fi
+    collect_env_info
+    add_self $svc_name || exit $?
+fi
 
 log_stderr "run start_cn.sh"
 

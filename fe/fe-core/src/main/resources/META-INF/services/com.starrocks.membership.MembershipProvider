@@ -1,2 +1,3 @@
 com.starrocks.membership.embedded.EmbeddedMembershipProvider
 com.starrocks.membership.zookeeper.ZookeeperMembershipProvider
+com.starrocks.membership.kubernetes.KubernetesMembershipProvider

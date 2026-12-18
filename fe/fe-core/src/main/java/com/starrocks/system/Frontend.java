@@ -72,7 +72,10 @@ public class Frontend extends JsonWriter {
     private String heartbeatErrMsg = "";
     private String feVersion;
 
-    private boolean isAlive = false;
+    private volatile boolean isAlive = false;
+
+    // Local recovery sequence used by leader-side membership grace tracking; never replayed.
+    private transient volatile long aliveGeneration;
 
     private int heartbeatRetryTimes = 0;
 
@@ -119,6 +122,10 @@ public class Frontend extends JsonWriter {
 
     public boolean isAlive() {
         return isAlive;
+    }
+
+    public long getAliveGeneration() {
+        return aliveGeneration;
     }
 
     public int getEditLogPort() {
@@ -220,6 +227,10 @@ public class Frontend extends JsonWriter {
                 isAlive = hbResponse.aliveStatus == HeartbeatResponse.AliveStatus.ALIVE;
                 heartbeatRetryTimes = 0;
             }
+        }
+
+        if (!isReplay && !prevIsAlive && isAlive) {
+            aliveGeneration++;
         }
 
         try {

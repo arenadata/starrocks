@@ -48,6 +48,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -324,6 +325,55 @@ public class SystemInfoServiceTest {
 
 
         Config.enable_trace_historical_node = savedConfig;
+    }
+
+    @Test
+    public void testDropComputeNodeRetriesAfterRemoveWorkerFailure() throws Exception {
+        mockFunc();
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        ComputeNode cn = new ComputeNode(10002, "newHost", 1000);
+        cn.setStarletPort(1001);
+        service.addComputeNode(cn);
+        StarOSAgent starOSAgent = new StarOSAgent();
+        AtomicInteger removeWorkerCalls = new AtomicInteger();
+        AtomicInteger dropJournalCalls = new AtomicInteger();
+        new Expectations() {
+            {
+                globalStateMgr.getStarOSAgent();
+                result = starOSAgent;
+            }
+        };
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public void removeWorker(String workerAddress, long workerGroupId) throws DdlException {
+                if (removeWorkerCalls.incrementAndGet() == 1) {
+                    throw new DdlException("transient StarMgr failure");
+                }
+            }
+        };
+        new MockUp<EditLog>() {
+            @Mock
+            public void logDropComputeNode(DropComputeNodeLog log) {
+                dropJournalCalls.incrementAndGet();
+            }
+        };
+
+        Assertions.assertThrows(DdlException.class,
+                () -> service.dropComputeNode("newHost", 1000, "", ""));
+        Assertions.assertSame(cn, service.getComputeNode(10002));
+        Assertions.assertSame(cn, service.getComputeNodeWithHeartbeatPort("newHost", 1000));
+        Assertions.assertEquals(0, dropJournalCalls.get());
+
+        service.dropComputeNode("newHost", 1000, "", "");
+        Assertions.assertNull(service.getComputeNode(10002));
+        Assertions.assertNull(service.getComputeNodeWithHeartbeatPort("newHost", 1000));
+        Assertions.assertEquals(2, removeWorkerCalls.get());
+        Assertions.assertEquals(1, dropJournalCalls.get());
     }
 
     @Test

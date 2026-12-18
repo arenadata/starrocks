@@ -53,11 +53,14 @@ public final class MembersFile {
     private final long generation;
     private final Set<FrontendSpec> frontends;
     private final Set<ComputeNodeSpec> computeNodes;
+    private final boolean frontendsSectionPresent;
 
-    private MembersFile(long generation, Set<FrontendSpec> frontends, Set<ComputeNodeSpec> computeNodes) {
+    private MembersFile(long generation, Set<FrontendSpec> frontends, Set<ComputeNodeSpec> computeNodes,
+                        boolean frontendsSectionPresent) {
         this.generation = generation;
         this.frontends = Collections.unmodifiableSet(frontends);
         this.computeNodes = Collections.unmodifiableSet(computeNodes);
+        this.frontendsSectionPresent = frontendsSectionPresent;
     }
 
     public static MembersFile load(Path path) throws MembershipException {
@@ -78,6 +81,7 @@ public final class MembersFile {
         long generation = 0;
         boolean generationSeen = false;
         String section = null;
+        boolean frontendsSectionPresent = false;
         Set<HostPort> seen = new LinkedHashSet<>();
         Set<FrontendSpec> frontends = new LinkedHashSet<>();
         Set<ComputeNodeSpec> computeNodes = new LinkedHashSet<>();
@@ -91,6 +95,7 @@ public final class MembersFile {
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.equals(FRONTENDS_SECTION) || lower.equals(COMPUTE_NODES_SECTION)) {
                 section = lower;
+                frontendsSectionPresent |= section.equals(FRONTENDS_SECTION);
                 continue;
             }
             if (lower.startsWith("[")) {
@@ -133,7 +138,7 @@ public final class MembersFile {
                 computeNodes.add(new ComputeNodeSpec(hostPort, warehouse, cnGroup));
             }
         }
-        return new MembersFile(generation, frontends, computeNodes);
+        return new MembersFile(generation, frontends, computeNodes, frontendsSectionPresent);
     }
 
     private static String stripComment(String line) {
@@ -160,6 +165,11 @@ public final class MembersFile {
         } catch (IllegalArgumentException e) {
             throw new MembershipException("line " + lineNo + ": " + e.getMessage());
         }
+    }
+
+    /** Whether the file declares a [frontends] section at all, even an empty one. */
+    public boolean hasFrontendsSection() {
+        return frontendsSectionPresent;
     }
 
     public long getGeneration() {

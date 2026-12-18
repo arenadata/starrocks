@@ -84,6 +84,9 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     @SerializedName("isAlive")
     private AtomicBoolean isAlive;
 
+    // Local recovery sequence used by leader-side membership grace tracking; never replayed.
+    private transient volatile long aliveGeneration;
+
     @SerializedName("isDecommissioned")
     private final AtomicBoolean isDecommissioned;
     @SerializedName("decommissionType")
@@ -410,6 +413,10 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         return this.isAlive.get();
     }
 
+    public long getAliveGeneration() {
+        return aliveGeneration;
+    }
+
     public boolean isDecommissioned() {
         return this.isDecommissioned.get();
     }
@@ -548,6 +555,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         boolean changedToShutdown = false;
         boolean becomeDead = false;
         int oldHeartbeatRetryTimes = this.heartbeatRetryTimes;
+        boolean wasAlive = isAlive.get();
         if (hbResponse.getStatus() == HeartbeatResponse.HbStatus.OK) {
             if (this.version == null) {
                 return false;
@@ -687,6 +695,10 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                     LOG.info("{} alive status is changed to {}", this, newIsAlive);
                 }
             }
+        }
+
+        if (!isReplay && !wasAlive && isAlive.get()) {
+            aliveGeneration++;
         }
 
         if (!GlobalStateMgr.isCheckpointThread()) {
