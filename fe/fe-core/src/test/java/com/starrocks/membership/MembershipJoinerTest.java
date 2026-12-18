@@ -102,7 +102,13 @@ public class MembershipJoinerTest {
 
     private static MembershipJoiner joiner(FakeMembershipProvider provider, FakeClient client, CountingSleeper sleeper,
                                            boolean stateNew, List<HostPort> extraSeeds) {
-        return new MembershipJoiner(provider, CTX, extraSeeds, client, sleeper, () -> stateNew);
+        return joiner(provider, client, sleeper, stateNew, extraSeeds, () -> 0L);
+    }
+
+    private static MembershipJoiner joiner(FakeMembershipProvider provider, FakeClient client, CountingSleeper sleeper,
+                                           boolean stateNew, List<HostPort> extraSeeds,
+                                           java.util.function.LongSupplier clock) {
+        return new MembershipJoiner(provider, CTX, extraSeeds, client, sleeper, () -> stateNew, clock);
     }
 
     @Test
@@ -382,5 +388,129 @@ public class MembershipJoinerTest {
 
         Assertions.assertEquals(Decision.ofJoin(LEADER),
                 joiner(provider, client, new CountingSleeper(), false, List.of(SEED1)).attempt(1));
+    }
+
+    @Test
+    public void testBootstrapWaitsTheObservationWindowWhenSeedsExist() throws Exception {
+        // parity with the legacy entrypoint probe window: seeds that are merely still starting
+        // (unreachable: journal replay, waitForReady, no HTTP yet) get
+        // fe_membership_bootstrap_wait_seconds to answer before an empty-meta candidate decides
+        // it is the first node of a new cluster
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1);
+        provider.candidate = true;
+        FakeClient client = new FakeClient();
+        client.unreachable.add(SEED1);
+        long[] now = {0};
+        MembershipJoiner joiner = joiner(provider, client, new CountingSleeper(), true, List.of(), () -> now[0]);
+
+        Assertions.assertNull(joiner.attempt(1));
+        now[0] = 29_999;
+        Assertions.assertNull(joiner.attempt(2));
+        now[0] = 30_000;
+        Assertions.assertEquals(Decision.ofBootstrap(), joiner.attempt(3));
+    }
+
+    @Test
+    public void testBootstrapWithoutSeedsDoesNotWait() throws Exception {
+        // an honest single-FE deployment has nobody to observe; the window must not delay it
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.candidate = true;
+        long[] now = {0};
+
+        Assertions.assertEquals(Decision.ofBootstrap(),
+                joiner(provider, new FakeClient(), new CountingSleeper(), true, List.of(), () -> now[0]).attempt(1));
+    }
+
+    @Test
+    public void testObservationWindowDoesNotDelayJoining() throws Exception {
+        // the window guards only the bootstrap decision; a live leader is joined immediately
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1);
+        FakeClient client = new FakeClient();
+        client.leaders.put(SEED1, leaderInfo());
+        client.joinOutcome = joined(LEADER);
+        long[] now = {0};
+
+        Assertions.assertEquals(Decision.ofJoin(LEADER),
+                joiner(provider, client, new CountingSleeper(), true, List.of(), () -> now[0]).attempt(1));
+    }
+
+    @Test
+    public void testMemberWithoutLeaderForbidsBootstrapEvenAfterTheWindow() throws Exception {
+        // a seed that answers without a leader belongs to an existing cluster: bootstrapping a
+        // second group is forbidden, and the observation is sticky — the ban holds in later
+        // rounds where the same seeds no longer answer at all
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1, SEED2);
+        provider.candidate = true;
+        FakeClient client = new FakeClient();
+        long[] now = {0};
+        MembershipJoiner joiner = joiner(provider, client, new CountingSleeper(), true, List.of(), () -> now[0]);
+
+        Assertions.assertNull(joiner.attempt(1));   // both seeds answer with no leader: members
+        client.unreachable.add(SEED1);
+        client.unreachable.add(SEED2);
+        now[0] = 60_000;
+        Assertions.assertNull(joiner.attempt(2));   // silent now, yet still forbidden
+    }
+
+    @Test
+    public void testObservationWindowStartsOnlyAfterSeedDiscoverySucceeds() throws Exception {
+        // time while the provider cannot list seeds must not count toward the window: the
+        // candidate has not seen the topology yet, so the window starts on the first successful
+        // discovery instead (a clock started at construction would bootstrap here)
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1);
+        provider.seedsFail = true;
+        provider.candidate = true;
+        FakeClient client = new FakeClient();
+        client.unreachable.add(SEED1);
+        long[] now = {35_000};
+
+        MembershipJoiner joiner = joiner(provider, client, new CountingSleeper(), true, List.of(), () -> now[0]);
+        Assertions.assertNull(joiner.attempt(1));   // discovery failed: window not running
+
+        provider.seedsFail = false;
+        Assertions.assertNull(joiner.attempt(2));   // discovery succeeds; the window starts now
+
+        now[0] = 65_000;
+        Assertions.assertEquals(Decision.ofBootstrap(), joiner.attempt(3));
+    }
+
+    @Test
+    public void testNegativeMonotonicClockStillElapsesTheWindow() throws Exception {
+        // System.nanoTime may return negative values (JVM spec); the window must still elapse
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1);
+        provider.candidate = true;
+        FakeClient client = new FakeClient();
+        client.unreachable.add(SEED1);
+        long[] now = {-60_000};
+
+        MembershipJoiner joiner = joiner(provider, client, new CountingSleeper(), true, List.of(), () -> now[0]);
+        Assertions.assertNull(joiner.attempt(1));
+        now[0] = -31_000;
+        Assertions.assertNull(joiner.attempt(2));
+        now[0] = -30_000;
+        Assertions.assertEquals(Decision.ofBootstrap(), joiner.attempt(3));
+    }
+
+    @Test
+    public void testMemberWithoutLeaderStillJoinsWhenLeaderAppears() throws Exception {
+        // the sticky observation forbids only the bootstrap; a leader appearing on that same
+        // seed is joined as usual
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seeds = List.of(SEED1);
+        provider.candidate = true;
+        FakeClient client = new FakeClient();
+        client.joinOutcome = joined(LEADER);
+        CountingSleeper sleeper = new CountingSleeper();
+        sleeper.onSleep = () -> client.leaders.put(SEED1, leaderInfo());
+        long[] now = {0};
+
+        Decision decision = joiner(provider, client, sleeper, true, List.of(), () -> now[0]).resolve();
+
+        Assertions.assertEquals(Decision.ofJoin(LEADER), decision);
     }
 }

@@ -105,6 +105,10 @@ public final class MembershipProviders {
         }
         FrontendNodeType role = parseRole(Config.fe_membership_role);
         validateInitialState(Config.fe_cluster_initial_state);
+        if (Config.fe_membership_bootstrap_wait_seconds < 0) {
+            throw new MembershipException("fe_membership_bootstrap_wait_seconds must not be negative; "
+                    + "zero disables the bootstrap observation window");
+        }
         if (isInitialStateNew()) {
             LOG.warn("fe_cluster_initial_state is new: this FE creates a new cluster when no seed answers. "
                     + "fe_seed_nodes must be the same, in the same order, on every FE of the cluster; switch "

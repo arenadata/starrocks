@@ -2352,6 +2352,15 @@ public class Config extends ConfigBase {
     public static int fe_membership_http_timeout_ms = 5000;
 
     /**
+     * Seconds an empty-meta bootstrap candidate with successfully discovered, nonempty seeds keeps
+     * postponing the bootstrap, mirroring the legacy entrypoint probe window: seeds that are merely
+     * still starting get this long to answer. A seed that ever answers without a leader forbids the
+     * bootstrap for good. With no seeds at all the bootstrap is immediate. Zero disables the wait.
+     */
+    @ConfField
+    public static int fe_membership_bootstrap_wait_seconds = 30;
+
+    /**
      * Seconds between rounds of the membership reconciler on the leader.
      */
     @ConfField(mutable = true)
