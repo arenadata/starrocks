@@ -523,6 +523,11 @@ public class StarRocksFE {
                     } catch (Throwable e) {
                         LOG.warn("printing running query failed when fe shut down", e);
                     }
+                    try {
+                        MembershipProviders.close();
+                    } catch (Throwable e) {
+                        LOG.warn("closing membership provider failed when fe shut down", e);
+                    }
                 });
 
                 t.start();

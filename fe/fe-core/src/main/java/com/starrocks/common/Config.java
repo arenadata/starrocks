@@ -2267,7 +2267,8 @@ public class Config extends ConfigBase {
     public static String fe_membership_k8s_cluster_domain = "cluster.local";
 
     /**
-     * FE StatefulSet name. Empty disables FE seeds, desired-membership reconciliation, and frontend join gating.
+     * FE StatefulSet name. Empty disables FE seeds, desired-membership reconciliation, and frontend join gating,
+     * and is allowed only with fe_cluster_initial_state=existing. Kubernetes FE membership supports FOLLOWER only.
      */
     @ConfField
     public static String fe_membership_k8s_fe_sts = "";

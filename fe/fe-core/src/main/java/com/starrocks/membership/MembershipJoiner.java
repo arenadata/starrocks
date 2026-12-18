@@ -63,6 +63,9 @@ public final class MembershipJoiner implements AutoCloseable {
         }
     }
 
+    private record SeedDiscovery(List<HostPort> seeds, boolean providerReadSucceeded) {
+    }
+
     /** Transport to seeds and the leader; a fake in tests. */
     public interface LeaderClient {
         /** Empty when the seed answers but has no leader. IOException when it does not answer. */
@@ -144,12 +147,20 @@ public final class MembershipJoiner implements AutoCloseable {
     /** One round of the protocol. Null means: nothing decided yet, try again later. */
     @VisibleForTesting
     Decision attempt(int attempt) throws MembershipException {
-        List<HostPort> seeds = seeds();
+        SeedDiscovery discovery = seeds();
+        List<HostPort> seeds = discovery.seeds();
         LeaderInfo leader = findLeader(seeds);
         if (leader != null) {
             return join(leader);
         }
-        Optional<String> recorded = provider.existingClusterId();
+        Optional<String> recorded;
+        try {
+            recorded = provider.existingClusterId();
+        } catch (MembershipException e) {
+            LOG.warn("attempt {}: provider {} cannot read the cluster id, retrying: {}",
+                    attempt, provider.name(), e.getMessage());
+            return null;
+        }
         if (recorded.isPresent()) {
             LOG.warn("attempt {}: cluster {} is recorded but no leader answered among {}, waiting",
                     attempt, recorded.get(), seeds);
@@ -159,7 +170,19 @@ public final class MembershipJoiner implements AutoCloseable {
             LOG.warn("attempt {}: no leader among {} and fe_cluster_initial_state is not new, waiting", attempt, seeds);
             return null;
         }
-        if (provider.isBootstrapCandidate()) {
+        if (!discovery.providerReadSucceeded()) {
+            LOG.warn("attempt {}: provider seed discovery failed, bootstrap is postponed", attempt);
+            return null;
+        }
+        boolean bootstrapCandidate;
+        try {
+            bootstrapCandidate = provider.isBootstrapCandidate();
+        } catch (MembershipException e) {
+            LOG.warn("attempt {}: provider {} cannot resolve the bootstrap candidate, retrying: {}",
+                    attempt, provider.name(), e.getMessage());
+            return null;
+        }
+        if (bootstrapCandidate) {
             LOG.info("no leader among {} and this FE is the bootstrap candidate, creating a new cluster", seeds);
             return Decision.ofBootstrap();
         }
@@ -167,19 +190,21 @@ public final class MembershipJoiner implements AutoCloseable {
         return null;
     }
 
-    private List<HostPort> seeds() {
+    private SeedDiscovery seeds() {
         List<HostPort> seeds = new ArrayList<>();
+        boolean providerReadSucceeded = true;
         try {
             for (HostPort seed : provider.seeds()) {
                 addSeed(seeds, seed);
             }
         } catch (MembershipException e) {
+            providerReadSucceeded = false;
             LOG.warn("provider {} cannot list seeds: {}", provider.name(), e.getMessage());
         }
         for (HostPort seed : extraSeeds) {
             addSeed(seeds, seed);
         }
-        return seeds;
+        return new SeedDiscovery(seeds, providerReadSucceeded);
     }
 
     private void addSeed(List<HostPort> seeds, HostPort seed) {

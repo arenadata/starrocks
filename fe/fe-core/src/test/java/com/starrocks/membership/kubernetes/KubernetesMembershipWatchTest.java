@@ -27,17 +27,18 @@ import io.fabric8.kubernetes.api.model.PodTemplateSpec;
 import io.fabric8.kubernetes.api.model.apps.StatefulSet;
 import io.fabric8.kubernetes.api.model.apps.StatefulSetSpec;
 import io.fabric8.kubernetes.client.KubernetesClient;
-import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.AppsAPIGroupDSL;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
-import mockit.Mock;
-import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -187,17 +188,66 @@ public class KubernetesMembershipWatchTest {
     }
 
     @Test
-    public void informerStartupFailureFallsBackToPolling() throws Exception {
-        new MockUp<KubernetesClient>() {
-            @Mock
-            public AppsAPIGroupDSL apps() {
-                throw new KubernetesClientException("informer startup failed");
-            }
-        };
-        provider = new KubernetesMembershipProvider(client, tempDir);
+    public void runtimeInformerStartupFailureAllowsPollingReads() throws Exception {
+        create(statefulSet("sr-fe", 1));
+        AtomicInteger appsCalls = new AtomicInteger();
+        KubernetesClient failingClient = failingAppsClient(client, 0, appsCalls, () -> { });
+        provider = new KubernetesMembershipProvider(failingClient, tempDir);
         provider.addChangeListener(() -> { });
 
         provider.start(context(true));
+
+        assertEquals(1, provider.seeds().size());
+        assertTrue(appsCalls.get() >= 2);
+    }
+
+    @Test
+    public void secondInformerStartupFailureClosesTheFirstInformer() throws Exception {
+        Config.fe_membership_k8s_cn_selector = "app=starrocks,component=cn";
+        create(statefulSet("sr-fe", 1));
+        AtomicInteger appsCalls = new AtomicInteger();
+        AtomicInteger callbacks = new AtomicInteger();
+        CountDownLatch initialCallback = new CountDownLatch(1);
+        KubernetesClient failingClient = failingAppsClient(client, 1, appsCalls, () -> {
+            try {
+                assertTrue(initialCallback.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        });
+        provider = new KubernetesMembershipProvider(failingClient, tempDir);
+        provider.addChangeListener(() -> {
+            callbacks.incrementAndGet();
+            initialCallback.countDown();
+        });
+
+        provider.start(context(true));
+        int afterStart = callbacks.get();
+        admin.apps().statefulSets().inNamespace("analytics").withName("sr-fe").delete();
+        Thread.sleep(250);
+
+        assertEquals(afterStart, callbacks.get());
+    }
+
+    private static KubernetesClient failingAppsClient(KubernetesClient delegate, int failingCall,
+            AtomicInteger appsCalls, Runnable beforeFailure) {
+        AppsAPIGroupDSL realApps = delegate.apps();
+        return (KubernetesClient) Proxy.newProxyInstance(KubernetesClient.class.getClassLoader(),
+                new Class<?>[] {KubernetesClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("apps") && method.getParameterCount() == 0) {
+                        if (appsCalls.getAndIncrement() == failingCall) {
+                            beforeFailure.run();
+                            throw new UncheckedIOException("informer startup failed", new IOException("token read"));
+                        }
+                        return realApps;
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     private KubernetesClient createAdminClient() {
@@ -268,5 +318,6 @@ public class KubernetesMembershipWatchTest {
         Config.fe_membership_k8s_cluster_id_annotation = "starrocks.arenadata.io/cluster-id";
         Config.fe_membership_k8s_watch_enabled = false;
         Config.fe_membership_k8s_api_timeout_ms = 5000;
+        Config.fe_cluster_initial_state = "existing";
     }
 }

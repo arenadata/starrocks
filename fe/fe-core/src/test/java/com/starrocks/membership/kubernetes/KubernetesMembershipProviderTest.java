@@ -17,6 +17,7 @@ package com.starrocks.membership.kubernetes;
 import com.starrocks.common.Config;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.membership.ComputeNodeSpec;
+import com.starrocks.membership.FrontendSpec;
 import com.starrocks.membership.HostPort;
 import com.starrocks.membership.MembershipContext;
 import com.starrocks.membership.MembershipException;
@@ -30,6 +31,7 @@ import io.fabric8.kubernetes.api.model.PodSpec;
 import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.api.model.PodTemplateSpec;
 import io.fabric8.kubernetes.api.model.apps.StatefulSet;
+import io.fabric8.kubernetes.api.model.apps.StatefulSetOrdinals;
 import io.fabric8.kubernetes.api.model.apps.StatefulSetSpec;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
@@ -122,7 +124,7 @@ public class KubernetesMembershipProviderTest {
         startProvider(false, "127.0.0.1");
 
         assertEquals(List.of(), provider.seeds());
-        assertTrue(provider.isBootstrapCandidate());
+        assertFalse(provider.isBootstrapCandidate());
         assertEquals(Optional.empty(), provider.expectedFrontends());
         assertEquals(Optional.empty(), provider.expectedComputeNodes());
         assertFalse(provider.gatesFrontendJoins());
@@ -287,6 +289,59 @@ public class KubernetesMembershipProviderTest {
         assertTrue(exception.getMessage().contains("namespace"), exception.getMessage());
     }
 
+    @Test
+    public void blankFrontendStsIsRejectedForInitialBootstrap() {
+        Config.fe_membership_k8s_fe_sts = "";
+        Config.fe_cluster_initial_state = "new";
+
+        MembershipException exception = assertThrows(MembershipException.class,
+                () -> startProvider(true, "fe-0.fe.svc"));
+        assertTrue(exception.getMessage().contains("fe_membership_k8s_fe_sts"), exception.getMessage());
+    }
+
+    @Test
+    public void observerFrontendStsIsRejectedDuringStartup() {
+        provider = new KubernetesMembershipProvider(client, tempDir);
+        MembershipContext observer = new MembershipContext(
+                new HostPort("fe-0.fe.svc", Config.edit_log_port), FrontendNodeType.OBSERVER, true);
+
+        MembershipException exception = assertThrows(MembershipException.class, () -> provider.start(observer));
+        assertTrue(exception.getMessage().contains("FOLLOWER"), exception.getMessage());
+    }
+
+    @Test
+    public void frontendSeedsHonorStatefulSetStartOrdinal() throws Exception {
+        create(withStartOrdinal(statefulSet("sr-fe", "sr-fe-headless", 2, null, null), 5));
+        startProvider(true, fqdn("sr-fe", 5, "sr-fe-headless"));
+
+        HostPort fifth = new HostPort(fqdn("sr-fe", 5, "sr-fe-headless"), Config.edit_log_port);
+        HostPort sixth = new HostPort(fqdn("sr-fe", 6, "sr-fe-headless"), Config.edit_log_port);
+        assertEquals(List.of(fifth, sixth), provider.seeds());
+        assertTrue(provider.isBootstrapCandidate());
+        assertEquals(Set.of(new FrontendSpec(fifth, FrontendNodeType.FOLLOWER),
+                new FrontendSpec(sixth, FrontendNodeType.FOLLOWER)), provider.expectedFrontends().orElseThrow());
+    }
+
+    @Test
+    public void fqdnComputeNodesHonorStatefulSetStartOrdinal() throws Exception {
+        Config.fe_membership_k8s_fe_sts = "";
+        create(withStartOrdinal(statefulSet("cn", "cn-headless", 2, null, null), 5));
+        startProvider(true, "fe-0.fe.svc");
+
+        assertEquals(Set.of(
+                new ComputeNodeSpec(new HostPort(fqdn("cn", 5, "cn-headless"), 9050)),
+                new ComputeNodeSpec(new HostPort(fqdn("cn", 6, "cn-headless"), 9050))),
+                provider.expectedComputeNodes().orElseThrow());
+    }
+
+    @Test
+    public void negativeStatefulSetStartOrdinalFailsClosed() throws Exception {
+        create(withStartOrdinal(statefulSet("sr-fe", "sr-fe-headless", 2, null, null), -1));
+        startProvider(true, fqdn("sr-fe", 0, "sr-fe-headless"));
+
+        assertThrows(MembershipException.class, provider::seeds);
+    }
+
     private void startProvider(boolean useFqdn, String self) throws MembershipException {
         provider = new KubernetesMembershipProvider(client, tempDir);
         provider.start(context(useFqdn, self));
@@ -307,6 +362,13 @@ public class KubernetesMembershipProviderTest {
 
     private static String fqdn(String sts, int ordinal, String service) {
         return sts + "-" + ordinal + "." + service + ".analytics.svc.cluster.local";
+    }
+
+    private static StatefulSet withStartOrdinal(StatefulSet statefulSet, int start) {
+        StatefulSetOrdinals ordinals = new StatefulSetOrdinals();
+        ordinals.setStart(start);
+        statefulSet.getSpec().setOrdinals(ordinals);
+        return statefulSet;
     }
 
     private static StatefulSet statefulSet(String name, String serviceName, Integer replicas,
@@ -382,5 +444,6 @@ public class KubernetesMembershipProviderTest {
         Config.fe_membership_k8s_cluster_id_annotation = "starrocks.arenadata.io/cluster-id";
         Config.fe_membership_k8s_watch_enabled = false;
         Config.fe_membership_k8s_api_timeout_ms = 5000;
+        Config.fe_cluster_initial_state = "existing";
     }
 }

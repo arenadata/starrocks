@@ -25,8 +25,10 @@ import java.util.Set;
 public class FakeMembershipProvider implements MembershipProvider {
     public List<HostPort> seeds = new ArrayList<>();
     public boolean seedsFail = false;
+    public boolean recordedClusterIdFail = false;
     public Optional<String> recordedClusterId = Optional.empty();
     public boolean candidate = false;
+    public boolean candidateFail = false;
     public Optional<Set<FrontendSpec>> expectedFrontends = Optional.empty();
     public Optional<Set<ComputeNodeSpec>> expectedComputeNodes = Optional.empty();
     public boolean gatesFrontendJoins = false;
@@ -55,12 +57,18 @@ public class FakeMembershipProvider implements MembershipProvider {
     }
 
     @Override
-    public Optional<String> existingClusterId() {
+    public Optional<String> existingClusterId() throws MembershipException {
+        if (recordedClusterIdFail) {
+            throw new MembershipException("cluster id read failed");
+        }
         return recordedClusterId;
     }
 
     @Override
-    public boolean isBootstrapCandidate() {
+    public boolean isBootstrapCandidate() throws MembershipException {
+        if (candidateFail) {
+            throw new MembershipException("candidate read failed");
+        }
         return candidate;
     }
 

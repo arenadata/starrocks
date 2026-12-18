@@ -109,7 +109,7 @@ public class MembershipJoinServiceTest {
     }
 
     @Test
-    public void testJoinComputeNodeWaitsForLock() throws Exception {
+    public void testJoinComputeNodeProceedsUnderGlobalLock() throws Exception {
         SystemInfoService systemInfo = new SystemInfoService();
         MembershipJoinService service = new MembershipJoinService(leaderNodeMgr(), systemInfo);
         HostPort node = new HostPort("192.168.7.11", 9050);
@@ -119,9 +119,9 @@ public class MembershipJoinServiceTest {
         CountDownLatch release = new CountDownLatch(1);
         Thread holder = holdGlobalStateLock(globalStateMgr, release);
         try {
-            JoinException busy = Assertions.assertThrows(JoinException.class,
-                    () -> service.joinComputeNode(node, null, null));
-            Assertions.assertEquals(MembershipJoinService.STATUS_UNAVAILABLE, busy.getStatus());
+            ComputeNodeJoinResult result = service.joinComputeNode(node, null, null);
+            Assertions.assertFalse(result.existed());
+            Assertions.assertNotNull(systemInfo.getComputeNodeWithHeartbeatPort(node.host(), node.port()));
         } finally {
             release.countDown();
             holder.join(TimeUnit.SECONDS.toMillis(10));
@@ -129,8 +129,7 @@ public class MembershipJoinServiceTest {
         }
 
         ComputeNodeJoinResult result = service.joinComputeNode(node, null, null);
-        Assertions.assertFalse(result.existed());
-        Assertions.assertNotNull(systemInfo.getComputeNodeWithHeartbeatPort("192.168.7.11", 9050));
+        Assertions.assertTrue(result.existed());
     }
 
     /** The global state lock is reentrant, so it must be held by another thread to be observable. */

@@ -170,6 +170,79 @@ public class ConfigTest {
         Assertions.assertEquals(99, Config.adaptive_choose_instances_threshold);
     }
 
+    @Test
+    public void testMembershipReconcileIntervalMustBePositive() {
+        int previous = Config.fe_membership_reconcile_interval_seconds;
+        try {
+            for (String invalid : List.of("0", "-1")) {
+                InvalidConfException e = Assertions.assertThrows(InvalidConfException.class,
+                        () -> Config.setMutableConfig("fe_membership_reconcile_interval_seconds", invalid, false, ""));
+                Assertions.assertTrue(e.getMessage().contains("fe_membership_reconcile_interval_seconds"));
+                Assertions.assertEquals(previous, Config.fe_membership_reconcile_interval_seconds);
+            }
+        } finally {
+            Config.fe_membership_reconcile_interval_seconds = previous;
+        }
+    }
+
+    @Test
+    public void testMembershipDropGraceAllowsZeroButNotNegative() throws Exception {
+        int previous = Config.fe_membership_drop_grace_seconds;
+        try {
+            Assertions.assertThrows(InvalidConfException.class,
+                    () -> Config.setMutableConfig("fe_membership_drop_grace_seconds", "-1", false, ""));
+            Assertions.assertEquals(previous, Config.fe_membership_drop_grace_seconds);
+
+            Config.setMutableConfig("fe_membership_drop_grace_seconds", "0", false, "");
+            Assertions.assertEquals(0, Config.fe_membership_drop_grace_seconds);
+        } finally {
+            Config.fe_membership_drop_grace_seconds = previous;
+        }
+    }
+
+    @Test
+    public void testInvalidMembershipConfigIsNotPersisted() throws Exception {
+        int previousInterval = Config.fe_membership_reconcile_interval_seconds;
+        int previousGrace = Config.fe_membership_drop_grace_seconds;
+        Path confFile = Files.createTempFile("membership", ".conf");
+        confFile.toFile().deleteOnExit();
+        Files.writeString(confFile, "fe_membership_reconcile_interval_seconds = 15\n"
+                + "fe_membership_drop_grace_seconds = 120\n");
+        Assumptions.assumeTrue(Files.isWritable(confFile));
+        config.init(confFile.toString());
+        Assumptions.assumeTrue(ConfigBase.isIsPersisted());
+        String originalContents = Files.readString(confFile);
+        try {
+            Assertions.assertThrows(InvalidConfException.class,
+                    () -> Config.setMutableConfig("fe_membership_reconcile_interval_seconds", "0", true, "root"));
+            Assertions.assertEquals(15, Config.fe_membership_reconcile_interval_seconds);
+            Assertions.assertEquals(originalContents, Files.readString(confFile));
+        } finally {
+            Config.fe_membership_reconcile_interval_seconds = previousInterval;
+            Config.fe_membership_drop_grace_seconds = previousGrace;
+        }
+    }
+
+    @Test
+    public void testMembershipTimingValidationAppliesWhenLoadingConfig() throws Exception {
+        int previousInterval = Config.fe_membership_reconcile_interval_seconds;
+        int previousGrace = Config.fe_membership_drop_grace_seconds;
+        Path confFile = Files.createTempFile("membership-invalid", ".conf");
+        confFile.toFile().deleteOnExit();
+        try {
+            for (String contents : List.of("fe_membership_reconcile_interval_seconds = 0\n",
+                    "fe_membership_drop_grace_seconds = -1\n")) {
+                Files.writeString(confFile, contents);
+                Assertions.assertThrows(InvalidConfException.class, () -> config.init(confFile.toString()));
+                Assertions.assertEquals(previousInterval, Config.fe_membership_reconcile_interval_seconds);
+                Assertions.assertEquals(previousGrace, Config.fe_membership_drop_grace_seconds);
+            }
+        } finally {
+            Config.fe_membership_reconcile_interval_seconds = previousInterval;
+            Config.fe_membership_drop_grace_seconds = previousGrace;
+        }
+    }
+
     private static class ConfigForArray extends ConfigBase {
 
         @ConfField(mutable = true)

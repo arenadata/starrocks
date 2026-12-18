@@ -223,6 +223,7 @@ public final class MembershipProviders {
         context = null;
         if (reconciler != null) {
             reconciler.setStop();
+            reconciler.trigger();
             reconciler = null;
         }
         if (provider != null) {

@@ -329,6 +329,50 @@ public class MembershipJoinerTest {
     }
 
     @Test
+    public void testProviderDiscoveryFailureDelaysBootstrapUntilRecovery() throws Exception {
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seedsFail = true;
+        provider.candidate = true;
+        MembershipJoiner joiner = joiner(provider, new FakeClient(), new CountingSleeper(), true, List.of());
+
+        Assertions.assertNull(joiner.attempt(1));
+        provider.seedsFail = false;
+        Assertions.assertEquals(Decision.ofBootstrap(), joiner.attempt(2));
+    }
+
+    @Test
+    public void testClusterIdReadFailureIsRetriedAfterSeedFailure() throws Exception {
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.seedsFail = true;
+        provider.recordedClusterIdFail = true;
+        provider.candidate = true;
+        CountingSleeper sleeper = new CountingSleeper();
+        sleeper.onSleep = () -> {
+            provider.seedsFail = false;
+            provider.recordedClusterIdFail = false;
+        };
+
+        Decision decision = joiner(provider, new FakeClient(), sleeper, true, List.of()).resolve();
+
+        Assertions.assertEquals(Decision.ofBootstrap(), decision);
+        Assertions.assertEquals(1, sleeper.sleeps);
+    }
+
+    @Test
+    public void testBootstrapCandidateReadFailureIsRetried() throws Exception {
+        FakeMembershipProvider provider = new FakeMembershipProvider();
+        provider.candidate = true;
+        provider.candidateFail = true;
+        CountingSleeper sleeper = new CountingSleeper();
+        sleeper.onSleep = () -> provider.candidateFail = false;
+
+        Decision decision = joiner(provider, new FakeClient(), sleeper, true, List.of()).resolve();
+
+        Assertions.assertEquals(Decision.ofBootstrap(), decision);
+        Assertions.assertEquals(1, sleeper.sleeps);
+    }
+
+    @Test
     public void testProviderSeedFailureFallsBackToExtraSeeds() throws Exception {
         FakeMembershipProvider provider = new FakeMembershipProvider();
         provider.seedsFail = true;

@@ -23,6 +23,7 @@ import com.starrocks.membership.MemberInfo;
 import com.starrocks.membership.MembershipContext;
 import com.starrocks.membership.MembershipException;
 import com.starrocks.membership.MembershipProvider;
+import com.starrocks.membership.MembershipProviders;
 import io.fabric8.kubernetes.api.model.Container;
 import io.fabric8.kubernetes.api.model.ContainerPort;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
@@ -97,6 +98,7 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
             throw new MembershipException("Kubernetes membership provider requires a membership context");
         }
         validateConfig();
+        validateContext(ctx);
         String resolvedNamespace = resolveNamespace();
         if (client == null) {
             client = createInClusterClient(resolvedNamespace);
@@ -137,7 +139,7 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
     @Override
     public boolean isBootstrapCandidate() throws MembershipException {
         if (Config.fe_membership_k8s_fe_sts.isBlank()) {
-            return true;
+            return false;
         }
         List<HostPort> seeds = seeds();
         return !seeds.isEmpty() && seeds.get(0).sameNode(requireContext().self());
@@ -230,10 +232,11 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
     private List<HostPort> frontendHosts(StatefulSet statefulSet) throws MembershipException {
         String name = statefulSetName(statefulSet);
         int replicas = replicas(statefulSet);
+        int firstOrdinal = firstOrdinal(statefulSet, replicas);
         String serviceName = requiredText(statefulSet.getSpec().getServiceName(), "StatefulSet spec.serviceName");
         List<HostPort> hosts = new ArrayList<>(replicas);
-        for (int ordinal = 0; ordinal < replicas; ordinal++) {
-            hosts.add(new HostPort(fqdn(name, ordinal, serviceName), Config.edit_log_port));
+        for (int index = 0; index < replicas; index++) {
+            hosts.add(new HostPort(fqdn(name, firstOrdinal + index, serviceName), Config.edit_log_port));
         }
         return hosts;
     }
@@ -243,10 +246,12 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
         for (StatefulSet statefulSet : statefulSets) {
             String name = statefulSetName(statefulSet);
             int replicas = replicas(statefulSet);
+            int firstOrdinal = firstOrdinal(statefulSet, replicas);
             String serviceName = requiredText(statefulSet.getSpec().getServiceName(), "StatefulSet spec.serviceName");
             int heartbeatPort = heartbeatPort(statefulSet);
-            for (int ordinal = 0; ordinal < replicas; ordinal++) {
-                desired.add(new ComputeNodeSpec(new HostPort(fqdn(name, ordinal, serviceName), heartbeatPort)));
+            for (int index = 0; index < replicas; index++) {
+                desired.add(new ComputeNodeSpec(
+                        new HostPort(fqdn(name, firstOrdinal + index, serviceName), heartbeatPort)));
             }
         }
         return desired;
@@ -370,6 +375,20 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
         return statefulSet.getSpec().getReplicas();
     }
 
+    private static int firstOrdinal(StatefulSet statefulSet, int replicas) throws MembershipException {
+        if (statefulSet.getSpec().getOrdinals() == null || statefulSet.getSpec().getOrdinals().getStart() == null) {
+            return 0;
+        }
+        int start = statefulSet.getSpec().getOrdinals().getStart();
+        if (start < 0) {
+            throw malformed("StatefulSet spec.ordinals.start must be non-negative");
+        }
+        if (replicas > 0 && (long) start + replicas - 1 > Integer.MAX_VALUE) {
+            throw malformed("StatefulSet ordinal range exceeds the integer limit");
+        }
+        return start;
+    }
+
     private static String statefulSetName(StatefulSet statefulSet) throws MembershipException {
         if (statefulSet.getMetadata() == null) {
             throw malformed("StatefulSet metadata must be present");
@@ -484,6 +503,7 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
         if (!started || !Config.fe_membership_k8s_watch_enabled || changeListener == null || !watches.isEmpty()) {
             return;
         }
+        boolean podWatch = false;
         try {
             String frontend = Config.fe_membership_k8s_fe_sts.trim();
             if (!frontend.isEmpty()) {
@@ -497,11 +517,20 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
                 if (!ctx.useFqdn()) {
                     watches.add(client.pods().inNamespace(namespace).withLabelSelector(selector)
                             .inform(triggeringHandler()));
+                    podWatch = true;
                 }
             }
-        } catch (KubernetesClientException | IllegalArgumentException e) {
+        } catch (RuntimeException e) {
             closeWatches();
             LOG.warn("cannot start Kubernetes membership informers; continuing with polling only", e);
+            return;
+        }
+        if (!watches.isEmpty()) {
+            LOG.info("Kubernetes membership informers started namespace={} feSts={} cnSelector={} mode={} "
+                            + "watches={} pods={} pollingIntervalSeconds={}",
+                    namespace, Config.fe_membership_k8s_fe_sts.trim(), Config.fe_membership_k8s_cn_selector.trim(),
+                    ctx.useFqdn() ? "FQDN" : "IP", watches.size(), podWatch,
+                    Config.fe_membership_reconcile_interval_seconds);
         }
     }
 
@@ -553,6 +582,19 @@ public final class KubernetesMembershipProvider implements MembershipProvider {
     private void ensureStarted() throws MembershipException {
         if (!started) {
             throw new MembershipException("Kubernetes membership provider is not started");
+        }
+    }
+
+    private static void validateContext(MembershipContext ctx) throws MembershipException {
+        if (Config.fe_membership_k8s_fe_sts.isBlank()) {
+            if (MembershipProviders.isInitialStateNew()) {
+                throw new MembershipException("fe_membership_k8s_fe_sts is required when fe_cluster_initial_state=new");
+            }
+            return;
+        }
+        if (ctx.desiredRole() != FrontendNodeType.FOLLOWER) {
+            throw new MembershipException("Kubernetes FE StatefulSet membership supports only FOLLOWER, got "
+                    + ctx.desiredRole());
         }
     }
 
