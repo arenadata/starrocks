@@ -56,6 +56,13 @@ public class ZookeeperMembershipProviderTest {
         server = new InProcessZooKeeper(tempDir.resolve("zk"));
     }
 
+    @Test
+    public void testDoesNotGateFrontendJoins() {
+        // frontends/ is a presence registry of already ready members: a joining node is never in
+        // it until it is ready, so the join API must not use it as an allow-list
+        Assertions.assertFalse(new ZookeeperMembershipProvider().gatesFrontendJoins());
+    }
+
     @AfterEach
     public void tearDown() throws Exception {
         for (ZookeeperMembershipProvider provider : providers) {
