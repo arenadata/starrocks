@@ -68,8 +68,14 @@ public class MembersFileTest {
     @Test
     public void testSectionsMayBeEmptyOrMissing() throws MembershipException {
         MembersFile file = MembersFile.parse(List.of("generation=1", "[compute_nodes]", "cn-1:9050"));
+        Assertions.assertFalse(file.hasFrontendsSection());
         Assertions.assertTrue(file.getFrontends().isEmpty());
         Assertions.assertEquals(1, file.getComputeNodes().size());
+
+        // the section present but empty is still a declared (empty) desired frontend set
+        MembersFile declaredEmpty = MembersFile.parse(List.of("generation=2", "[frontends]"));
+        Assertions.assertTrue(declaredEmpty.hasFrontendsSection());
+        Assertions.assertTrue(declaredEmpty.getFrontends().isEmpty());
     }
 
     @Test

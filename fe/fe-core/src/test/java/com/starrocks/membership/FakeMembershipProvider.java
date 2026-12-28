@@ -29,6 +29,7 @@ public class FakeMembershipProvider implements MembershipProvider {
     public boolean candidate = false;
     public Optional<Set<FrontendSpec>> expectedFrontends = Optional.empty();
     public Optional<Set<ComputeNodeSpec>> expectedComputeNodes = Optional.empty();
+    public boolean gatesFrontendJoins = false;
     public boolean providesToken = false;
     public String tokenToRead = null;
 
@@ -75,13 +76,18 @@ public class FakeMembershipProvider implements MembershipProvider {
     }
 
     @Override
-    public Optional<Set<FrontendSpec>> expectedFrontends() {
+    public Optional<Set<FrontendSpec>> expectedFrontends() throws MembershipException {
         return expectedFrontends;
     }
 
     @Override
     public Optional<Set<ComputeNodeSpec>> expectedComputeNodes() {
         return expectedComputeNodes;
+    }
+
+    @Override
+    public boolean gatesFrontendJoins() {
+        return gatesFrontendJoins;
     }
 
     @Override
