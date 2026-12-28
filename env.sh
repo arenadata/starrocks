@@ -98,6 +98,10 @@ if ! ${MVN_CMD} --version; then
 fi
 export MVN_CMD
 
+# Maven Central throttles shared GitHub runners with 429, extend the wagon backoff ladder and add fixed interval retries
+MAVEN_RETRY_OPTS="-Dmaven.wagon.httpconnectionManager.maxBackoffSeconds=600 -Dmaven.wagon.http.serviceUnavailableRetryStrategy.class=standard"
+export MAVEN_RETRY_OPTS
+
 CMAKE_CMD=cmake
 if [[ ! -z ${CUSTOM_CMAKE} ]]; then
     CMAKE_CMD=${CUSTOM_CMAKE}
