@@ -18,6 +18,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.FrontendDaemon;
+import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.system.ComputeNode;
@@ -32,12 +33,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
  * Leader-side daemon that converges the registered membership towards what the provider desires:
  * registers desired CNs that are missing, and drops FEs and CNs that are not desired once they have been
- * dead for the grace period. Live nodes are never dropped, and at most one node is dropped per round.
+ * dead for the grace period. Live nodes are never dropped, and at most one frontend and one compute node
+ * are dropped per round.
  */
 public class MembershipReconciler extends FrontendDaemon {
     private static final Logger LOG = LogManager.getLogger(MembershipReconciler.class);
@@ -46,8 +49,20 @@ public class MembershipReconciler extends FrontendDaemon {
     private final NodeMgr nodeMgr;
     private final SystemInfoService systemInfo;
     private final LongSupplier clock;
-    private final Map<HostPort, Long> frontendDeadSince = new HashMap<>();
-    private final Map<HostPort, Long> computeNodeDeadSince = new HashMap<>();
+    private final Object reconcileMonitor = new Object();
+    private final Map<HostPort, DropGrace> frontendDeadSince = new HashMap<>();
+    private final Map<HostPort, DropGrace> computeNodeDeadSince = new HashMap<>();
+    private boolean reconcilePending;
+
+    private record DropGrace(String registrationId, long aliveGeneration, long since, long retryAfter) {
+    }
+
+    private record FrontendDropCandidate(HostPort node, String nodeName, FrontendNodeType role,
+                                         long aliveGeneration) {
+    }
+
+    private record ComputeNodeDropCandidate(HostPort node, long id, long aliveGeneration) {
+    }
 
     public MembershipReconciler(MembershipProvider provider, NodeMgr nodeMgr, SystemInfoService systemInfo,
                                 LongSupplier clock) {
@@ -60,7 +75,8 @@ public class MembershipReconciler extends FrontendDaemon {
 
     public static MembershipReconciler forCurrentState(MembershipProvider provider) {
         NodeMgr nodeMgr = GlobalStateMgr.getCurrentState().getNodeMgr();
-        return new MembershipReconciler(provider, nodeMgr, nodeMgr.getClusterInfo(), System::currentTimeMillis);
+        return new MembershipReconciler(provider, nodeMgr, nodeMgr.getClusterInfo(),
+                () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
     }
 
     @Override
@@ -87,17 +103,30 @@ public class MembershipReconciler extends FrontendDaemon {
     }
 
     /**
-     * Wakes the daemon out of its interval sleep so a membership change notification is reconciled
-     * immediately. The interrupt flag is sticky, so a burst of notifications collapses into one extra
-     * cycle at most.
+     * Requests one additional reconcile without interrupting a cycle that is already running. Notifications
+     * received while a request is pending coalesce into that request.
      */
     void trigger() {
-        this.interrupt();
+        synchronized (reconcileMonitor) {
+            reconcilePending = true;
+            reconcileMonitor.notifyAll();
+        }
+    }
+
+    @Override
+    protected void waitForNextCycle(long intervalMs) throws InterruptedException {
+        synchronized (reconcileMonitor) {
+            if (!reconcilePending && intervalMs > 0) {
+                reconcileMonitor.wait(intervalMs);
+            }
+            reconcilePending = false;
+        }
     }
 
     @VisibleForTesting
     void reconcileFrontends() throws MembershipException {
         if (!Config.fe_membership_auto_drop_fe) {
+            frontendDeadSince.clear();
             return;
         }
         Optional<Set<FrontendSpec>> expected = provider.expectedFrontends();
@@ -112,6 +141,7 @@ public class MembershipReconciler extends FrontendDaemon {
         expected.get().forEach(spec -> desired.put(spec.hostPort(), spec));
         HostPort self = HostPort.of(nodeMgr.getSelfNode());
         Set<HostPort> present = new HashSet<>();
+        FrontendDropCandidate dropCandidate = null;
 
         for (Frontend fe : nodeMgr.getAllFrontends()) {
             if (fe.getEditLogPort() <= 0) {
@@ -131,23 +161,27 @@ public class MembershipReconciler extends FrontendDaemon {
                 }
                 continue;
             }
-            if (!readyToDrop(frontendDeadSince, node, fe.isAlive(), fe.getLastUpdateTime(), "frontend")) {
-                continue;
+            FrontendDropCandidate candidate = new FrontendDropCandidate(
+                    node, fe.getNodeName(), fe.getRole(), fe.getAliveGeneration());
+            boolean ready = readyToDrop(frontendDeadSince, node, candidate.nodeName(),
+                    candidate.aliveGeneration(), fe.isAlive(), "frontend");
+            if (dropCandidate == null && ready) {
+                dropCandidate = candidate;
             }
-            try {
-                nodeMgr.dropFrontend(fe.getRole(), fe.getHost(), fe.getEditLogPort());
-                frontendDeadSince.remove(node);
-                LOG.info("dropped frontend {} ({}): not desired and dead beyond the grace period", node, fe.getRole());
-            } catch (DdlException e) {
-                LOG.warn("failed to drop frontend {}: {}", node, e.getMessage());
-            }
-            return;
         }
         frontendDeadSince.keySet().retainAll(present);
+        if (dropCandidate == null) {
+            return;
+        }
+
+        dropFrontendGuarded(dropCandidate);
     }
 
     @VisibleForTesting
     void reconcileComputeNodes() throws MembershipException {
+        if (!Config.fe_membership_auto_drop_cn) {
+            computeNodeDeadSince.clear();
+        }
         if (!Config.fe_membership_auto_add_cn && !Config.fe_membership_auto_drop_cn) {
             return;
         }
@@ -160,28 +194,22 @@ public class MembershipReconciler extends FrontendDaemon {
         List<ComputeNode> current = systemInfo.getComputeNodes();
 
         if (Config.fe_membership_auto_add_cn) {
-            GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
-            if (!globalStateMgr.tryLock(false)) {
-                LOG.warn("globalStateMgr lock is busy, adding desired compute nodes is postponed to the next round");
-            } else {
-                try {
-                    for (ComputeNodeSpec spec : expected.get()) {
-                        boolean registered = current.stream()
-                                .anyMatch(cn -> new HostPort(cn.getHost(), cn.getHeartbeatPort()).sameNode(spec.hostPort()));
-                        if (registered) {
-                            continue;
-                        }
-                        try {
-                            systemInfo.checkSameNodeExist(spec.hostPort().host(), spec.hostPort().port());
-                            systemInfo.addComputeNode(spec.hostPort().host(), spec.hostPort().port(), spec.warehouse(),
-                                    spec.cnGroup());
-                            LOG.info("added compute node {} from the desired membership", spec);
-                        } catch (DdlException e) {
-                            LOG.warn("failed to add compute node {}: {}", spec, e.getMessage());
-                        }
+            synchronized (systemInfo) {
+                for (ComputeNodeSpec spec : expected.get()) {
+                    boolean registered = current.stream()
+                            .filter(cn -> cn.getHeartbeatPort() > 0)
+                            .anyMatch(cn -> new HostPort(cn.getHost(), cn.getHeartbeatPort()).sameNode(spec.hostPort()));
+                    if (registered) {
+                        continue;
                     }
-                } finally {
-                    globalStateMgr.unlock();
+                    try {
+                        systemInfo.checkSameNodeExist(spec.hostPort().host(), spec.hostPort().port());
+                        systemInfo.addComputeNode(spec.hostPort().host(), spec.hostPort().port(), spec.warehouse(),
+                                spec.cnGroup());
+                        LOG.info("added compute node {} from the desired membership", spec);
+                    } catch (DdlException e) {
+                        LOG.warn("failed to add compute node {}: {}", spec, e.getMessage());
+                    }
                 }
             }
         }
@@ -190,6 +218,7 @@ public class MembershipReconciler extends FrontendDaemon {
             return;
         }
         Set<HostPort> present = new HashSet<>();
+        ComputeNodeDropCandidate dropCandidate = null;
         for (ComputeNode cn : current) {
             if (cn.getHeartbeatPort() <= 0) {
                 continue;
@@ -200,38 +229,114 @@ public class MembershipReconciler extends FrontendDaemon {
                 computeNodeDeadSince.remove(node);
                 continue;
             }
-            if (!readyToDrop(computeNodeDeadSince, node, cn.isAlive(), cn.getLastUpdateMs(), "compute node")) {
-                continue;
+            ComputeNodeDropCandidate candidate =
+                    new ComputeNodeDropCandidate(node, cn.getId(), cn.getAliveGeneration());
+            boolean ready = readyToDrop(computeNodeDeadSince, node, Long.toString(candidate.id()),
+                    candidate.aliveGeneration(), cn.isAlive(), "compute node");
+            if (dropCandidate == null && ready) {
+                dropCandidate = candidate;
             }
-            try {
-                systemInfo.dropComputeNode(cn.getHost(), cn.getHeartbeatPort(), "", "");
-                computeNodeDeadSince.remove(node);
-                LOG.info("dropped compute node {}: not desired and dead beyond the grace period", node);
-            } catch (DdlException e) {
-                LOG.warn("failed to drop compute node {}: {}", node, e.getMessage());
-            }
-            return;
         }
         computeNodeDeadSince.keySet().retainAll(present);
+        if (dropCandidate == null) {
+            return;
+        }
+
+        dropComputeNodeGuarded(dropCandidate);
+    }
+
+    private void dropFrontendGuarded(FrontendDropCandidate candidate) {
+        HostPort node = candidate.node();
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        if (!globalStateMgr.tryLock(false)) {
+            LOG.warn("globalStateMgr lock is busy, dropping frontend {} is postponed to the next round", node);
+            return;
+        }
+        try {
+            Frontend current = nodeMgr.unprotectCheckFeExist(node.host(), node.port());
+            if (current == null || !current.getNodeName().equals(candidate.nodeName())) {
+                frontendDeadSince.remove(node);
+                LOG.info("frontend {} registration changed before drop, resetting its grace period", node);
+                return;
+            }
+            if (current.isAlive() || current.getAliveGeneration() != candidate.aliveGeneration()) {
+                frontendDeadSince.remove(node);
+                LOG.info("frontend {} liveness changed before drop, resetting its grace period", node);
+                return;
+            }
+            nodeMgr.dropFrontend(candidate.role(), node.host(), node.port());
+            frontendDeadSince.remove(node);
+            LOG.info("dropped frontend {} ({}): not desired and dead beyond the grace period",
+                    node, candidate.role());
+        } catch (DdlException e) {
+            backoffDrop(frontendDeadSince, node, candidate.nodeName(), candidate.aliveGeneration());
+            LOG.warn("failed to drop frontend {}: {}", node, e.getMessage());
+        } finally {
+            globalStateMgr.unlock();
+        }
+    }
+
+    private void dropComputeNodeGuarded(ComputeNodeDropCandidate candidate) {
+        HostPort node = candidate.node();
+        try {
+            boolean dropped = systemInfo.dropComputeNodeIfMatches(
+                    candidate.id(), candidate.aliveGeneration(), node.host(), node.port());
+            if (!dropped) {
+                computeNodeDeadSince.remove(node);
+                LOG.info("compute node {} registration or liveness changed before drop, resetting its grace period",
+                        node);
+                return;
+            }
+            computeNodeDeadSince.remove(node);
+            LOG.info("dropped compute node {}: not desired and dead beyond the grace period", node);
+        } catch (DdlException e) {
+            backoffDrop(computeNodeDeadSince, node, Long.toString(candidate.id()), candidate.aliveGeneration());
+            LOG.warn("failed to drop compute node {}: {}", node, e.getMessage());
+        }
+    }
+
+    private void backoffDrop(Map<HostPort, DropGrace> deadSince, HostPort node,
+                             String registrationId, long aliveGeneration) {
+        DropGrace grace = deadSince.get(node);
+        if (grace == null || !grace.registrationId().equals(registrationId)
+                || grace.aliveGeneration() != aliveGeneration) {
+            return;
+        }
+        long delayMs = Math.max(1000L, Config.fe_membership_reconcile_interval_seconds * 1000L);
+        deadSince.put(node, new DropGrace(registrationId, aliveGeneration, grace.since(),
+                clock.getAsLong() + delayMs));
     }
 
     /**
-     * Tracks since when an undesired node is dead. A node that never heartbeated counts from the first
-     * observation, so a joiner that is still starting gets the full grace period.
+     * Tracks the first local observation of an undesired dead registration. A local recovery between
+     * reconcile rounds changes the alive generation and starts a fresh grace period.
      */
-    private boolean readyToDrop(Map<HostPort, Long> deadSince, HostPort node, boolean alive, long lastAliveMs,
-                                String kind) {
+    private boolean readyToDrop(Map<HostPort, DropGrace> deadSince, HostPort node, String registrationId,
+                                long aliveGeneration, boolean alive, String kind) {
         long now = clock.getAsLong();
         if (alive) {
             deadSince.remove(node);
             LOG.info("{} {} is not desired but alive, keeping it", kind, node);
             return false;
         }
-        long since = deadSince.computeIfAbsent(node, k -> lastAliveMs > 0 ? Math.min(lastAliveMs, now) : now);
+        DropGrace grace = deadSince.get(node);
+        if (grace == null || !grace.registrationId().equals(registrationId)
+                || grace.aliveGeneration() != aliveGeneration) {
+            grace = new DropGrace(registrationId, aliveGeneration, now, 0);
+            deadSince.put(node, grace);
+            LOG.info("{} {} registration {} is not desired and dead; starting {} ms drop grace",
+                    kind, node, registrationId, Config.fe_membership_drop_grace_seconds * 1000L);
+        }
         long graceMs = Config.fe_membership_drop_grace_seconds * 1000L;
-        if (now - since < graceMs) {
-            LOG.info("{} {} is not desired and dead for {} s, dropping after {} s",
-                    kind, node, (now - since) / 1000, graceMs / 1000);
+        long elapsedMs = now - grace.since();
+        if (elapsedMs < graceMs) {
+            LOG.debug("{} {} is not desired and dead for {} ms, dropping after {} ms",
+                    kind, node, elapsedMs, graceMs);
+            return false;
+        }
+        if (now < grace.retryAfter()) {
+            LOG.debug("{} {} drop is in per-node backoff for another {} ms",
+                    kind, node, grace.retryAfter() - now);
             return false;
         }
         return true;

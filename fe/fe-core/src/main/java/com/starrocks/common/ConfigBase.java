@@ -279,9 +279,32 @@ public class ConfigBase {
                             "must be at least 30 seconds, current value: " + confVal);
                 }
                 break;
+            case "fe_membership_reconcile_interval_seconds":
+                int reconcileInterval = Integer.parseInt(confVal);
+                if (reconcileInterval <= 0) {
+                    throw new InvalidConfException("fe_membership_reconcile_interval_seconds must be positive, "
+                            + "current value: " + confVal);
+                }
+                break;
+            case "fe_membership_drop_grace_seconds":
+                int dropGrace = Integer.parseInt(confVal);
+                if (dropGrace < 0) {
+                    throw new InvalidConfException("fe_membership_drop_grace_seconds must not be negative, "
+                            + "current value: " + confVal);
+                }
+                break;
             default:
                 break;
         }
+    }
+
+    private static void validateConfigField(Field f, String confVal) throws InvalidConfException {
+        String normalized = confVal.trim();
+        String[] arrayArgs = normalized.split(",");
+        for (int i = 0; i < arrayArgs.length; i++) {
+            arrayArgs[i] = arrayArgs[i].trim();
+        }
+        validateConfValue(f, arrayArgs, normalized);
     }
 
     public static void setConfigField(Field f, String confVal) throws Exception {
@@ -360,6 +383,16 @@ public class ConfigBase {
 
     public static synchronized void setMutableConfig(String key, String value,
                                                      boolean isPersisted, String userIdentity) throws InvalidConfException {
+        Field field = allMutableConfigs.get(key);
+        if (field == null) {
+            throw new InvalidConfException(ErrorCode.ERROR_CONFIG_NOT_EXIST, key);
+        }
+        try {
+            ConfigBase.validateConfigField(field, value);
+        } catch (Exception e) {
+            throw new InvalidConfException("Failed to set config '" + key + "'. err: " + e.getMessage());
+        }
+
         if (isPersisted) {
             if (!ConfigBase.isIsPersisted()) {
                 String errMsg = String.format("Can not persist the new value of '%s': %s. Change it in the " +
@@ -375,11 +408,6 @@ public class ConfigBase {
             } catch (IOException e) {
                 throw new InvalidConfException("Failed to set config '" + key + "'. err: " + e.getMessage());
             }
-        }
-
-        Field field = allMutableConfigs.get(key);
-        if (field == null) {
-            throw new InvalidConfException(ErrorCode.ERROR_CONFIG_NOT_EXIST, key);
         }
 
         try {

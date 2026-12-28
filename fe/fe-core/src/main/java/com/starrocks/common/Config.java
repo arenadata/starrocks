@@ -2255,6 +2255,55 @@ public class Config extends ConfigBase {
     public static String fe_membership_embedded_members_file = "";
 
     /**
+     * Namespace containing the StarRocks StatefulSets. Empty reads the in-cluster service account namespace file.
+     */
+    @ConfField
+    public static String fe_membership_k8s_namespace = "";
+
+    /**
+     * Kubernetes cluster DNS domain used to construct FE and CN fully qualified names.
+     */
+    @ConfField
+    public static String fe_membership_k8s_cluster_domain = "cluster.local";
+
+    /**
+     * FE StatefulSet name. Empty disables FE seeds, desired-membership reconciliation, and frontend join gating,
+     * and is allowed only with fe_cluster_initial_state=existing. Kubernetes FE membership supports FOLLOWER only.
+     */
+    @ConfField
+    public static String fe_membership_k8s_fe_sts = "";
+
+    /**
+     * Label selector for CN StatefulSets. Empty disables CN reconciliation.
+     */
+    @ConfField
+    public static String fe_membership_k8s_cn_selector = "";
+
+    /**
+     * CN heartbeat port used when the StatefulSet pod template has no port named heartbeat-port.
+     */
+    @ConfField
+    public static int fe_membership_k8s_cn_heartbeat_port = 9050;
+
+    /**
+     * Annotation on the FE StatefulSet from which the operator-recorded cluster id is read.
+     */
+    @ConfField
+    public static String fe_membership_k8s_cluster_id_annotation = "starrocks.arenadata.io/cluster-id";
+
+    /**
+     * Whether Kubernetes watch events trigger an immediate membership reconciliation. Polling remains enabled.
+     */
+    @ConfField
+    public static boolean fe_membership_k8s_watch_enabled = false;
+
+    /**
+     * Timeout in milliseconds for an ordinary Kubernetes API GET. Long-lived watch responses have no request deadline.
+     */
+    @ConfField
+    public static int fe_membership_k8s_api_timeout_ms = 5000;
+
+    /**
      * ZooKeeper ensemble of the zookeeper membership provider, comma separated host:port list.
      * Required when fe_membership_provider is zookeeper.
      */
@@ -2301,6 +2350,15 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static int fe_membership_http_timeout_ms = 5000;
+
+    /**
+     * Seconds an empty-meta bootstrap candidate with successfully discovered, nonempty seeds keeps
+     * postponing the bootstrap, mirroring the legacy entrypoint probe window: seeds that are merely
+     * still starting get this long to answer. A seed that ever answers without a leader forbids the
+     * bootstrap for good. With no seeds at all the bootstrap is immediate. Zero disables the wait.
+     */
+    @ConfField
+    public static int fe_membership_bootstrap_wait_seconds = 30;
 
     /**
      * Seconds between rounds of the membership reconciler on the leader.

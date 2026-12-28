@@ -27,7 +27,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Startup protocol of an FE with empty meta: ask the seeds for the leader and register through the
@@ -63,6 +65,9 @@ public final class MembershipJoiner implements AutoCloseable {
         }
     }
 
+    private record SeedDiscovery(List<HostPort> seeds, boolean providerReadSucceeded) {
+    }
+
     /** Transport to seeds and the leader; a fake in tests. */
     public interface LeaderClient {
         /** Empty when the seed answers but has no leader. IOException when it does not answer. */
@@ -85,15 +90,23 @@ public final class MembershipJoiner implements AutoCloseable {
     private final LeaderClient client;
     private final Sleeper sleeper;
     private final BooleanSupplier initialStateNew;
+    private final LongSupplier clock;
+
+    /** A seed that answered without a leader belongs to an existing cluster; the observation is sticky. */
+    private boolean memberObserved;
+    private boolean observationStarted;
+    private long observationStart;
 
     public MembershipJoiner(MembershipProvider provider, MembershipContext ctx, List<HostPort> extraSeeds,
-                            LeaderClient client, Sleeper sleeper, BooleanSupplier initialStateNew) {
+                            LeaderClient client, Sleeper sleeper, BooleanSupplier initialStateNew,
+                            LongSupplier clock) {
         this.provider = Objects.requireNonNull(provider);
         this.ctx = Objects.requireNonNull(ctx);
         this.extraSeeds = List.copyOf(extraSeeds);
         this.client = Objects.requireNonNull(client);
         this.sleeper = Objects.requireNonNull(sleeper);
         this.initialStateNew = Objects.requireNonNull(initialStateNew);
+        this.clock = Objects.requireNonNull(clock);
     }
 
     /**
@@ -105,7 +118,8 @@ public final class MembershipJoiner implements AutoCloseable {
         MembershipContext ctx = MembershipProviders.context().orElseThrow();
         LeaderClient client = clientOverride != null ? clientOverride : new HttpLeaderClient();
         return new MembershipJoiner(provider, ctx, helperSeeds, client, Thread::sleep,
-                MembershipProviders::isInitialStateNew);
+                MembershipProviders::isInitialStateNew,
+                () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
     }
 
     @VisibleForTesting
@@ -144,12 +158,23 @@ public final class MembershipJoiner implements AutoCloseable {
     /** One round of the protocol. Null means: nothing decided yet, try again later. */
     @VisibleForTesting
     Decision attempt(int attempt) throws MembershipException {
-        List<HostPort> seeds = seeds();
-        LeaderInfo leader = findLeader(seeds);
-        if (leader != null) {
-            return join(leader);
+        SeedDiscovery discovery = seeds();
+        List<HostPort> seeds = discovery.seeds();
+        SeedScan scan = findLeader(seeds);
+        if (scan.memberObserved()) {
+            memberObserved = true;
         }
-        Optional<String> recorded = provider.existingClusterId();
+        if (scan.leader() != null) {
+            return join(scan.leader());
+        }
+        Optional<String> recorded;
+        try {
+            recorded = provider.existingClusterId();
+        } catch (MembershipException e) {
+            LOG.warn("attempt {}: provider {} cannot read the cluster id, retrying: {}",
+                    attempt, provider.name(), e.getMessage());
+            return null;
+        }
         if (recorded.isPresent()) {
             LOG.warn("attempt {}: cluster {} is recorded but no leader answered among {}, waiting",
                     attempt, recorded.get(), seeds);
@@ -159,7 +184,27 @@ public final class MembershipJoiner implements AutoCloseable {
             LOG.warn("attempt {}: no leader among {} and fe_cluster_initial_state is not new, waiting", attempt, seeds);
             return null;
         }
-        if (provider.isBootstrapCandidate()) {
+        if (!discovery.providerReadSucceeded()) {
+            LOG.warn("attempt {}: provider seed discovery failed, bootstrap is postponed", attempt);
+            return null;
+        }
+        boolean bootstrapCandidate;
+        try {
+            bootstrapCandidate = provider.isBootstrapCandidate();
+        } catch (MembershipException e) {
+            LOG.warn("attempt {}: provider {} cannot resolve the bootstrap candidate, retrying: {}",
+                    attempt, provider.name(), e.getMessage());
+            return null;
+        }
+        if (bootstrapCandidate) {
+            if (memberObserved) {
+                LOG.warn("attempt {}: a seed answered without a leader, so it belongs to an existing cluster; "
+                        + "bootstrap is forbidden, waiting for its leader", attempt);
+                return null;
+            }
+            if (!observationWindowElapsed(attempt, seeds)) {
+                return null;
+            }
             LOG.info("no leader among {} and this FE is the bootstrap candidate, creating a new cluster", seeds);
             return Decision.ofBootstrap();
         }
@@ -167,19 +212,46 @@ public final class MembershipJoiner implements AutoCloseable {
         return null;
     }
 
-    private List<HostPort> seeds() {
+    /**
+     * Mirrors the legacy entrypoint probe window: seeds that are merely still starting get
+     * {@link Config#fe_membership_bootstrap_wait_seconds} from the first successful discovery to
+     * answer. With no seeds at all — an honest single-FE deployment — there is nobody to observe
+     * and the bootstrap is immediate.
+     */
+    private boolean observationWindowElapsed(int attempt, List<HostPort> seeds) {
+        long waitMillis = Config.fe_membership_bootstrap_wait_seconds * 1000L;
+        if (waitMillis <= 0 || seeds.isEmpty()) {
+            return true;
+        }
+        long now = clock.getAsLong();
+        if (!observationStarted) {
+            observationStarted = true;
+            observationStart = now;
+        }
+        long elapsed = now - observationStart;
+        if (elapsed >= waitMillis) {
+            return true;
+        }
+        LOG.info("attempt {}: bootstrap postponed for {} more ms, watching seeds {} for leaders "
+                + "that may merely be still starting", attempt, waitMillis - elapsed, seeds);
+        return false;
+    }
+
+    private SeedDiscovery seeds() {
         List<HostPort> seeds = new ArrayList<>();
+        boolean providerReadSucceeded = true;
         try {
             for (HostPort seed : provider.seeds()) {
                 addSeed(seeds, seed);
             }
         } catch (MembershipException e) {
+            providerReadSucceeded = false;
             LOG.warn("provider {} cannot list seeds: {}", provider.name(), e.getMessage());
         }
         for (HostPort seed : extraSeeds) {
             addSeed(seeds, seed);
         }
-        return seeds;
+        return new SeedDiscovery(seeds, providerReadSucceeded);
     }
 
     private void addSeed(List<HostPort> seeds, HostPort seed) {
@@ -188,19 +260,28 @@ public final class MembershipJoiner implements AutoCloseable {
         }
     }
 
-    private LeaderInfo findLeader(List<HostPort> seeds) {
+    private record SeedScan(LeaderInfo leader, boolean memberObserved) {
+    }
+
+    /**
+     * Asks every seed for its leader. A seed that answers with no leader proves an existing
+     * cluster ({@code memberObserved}); a seed that does not answer proves nothing.
+     */
+    private SeedScan findLeader(List<HostPort> seeds) {
+        boolean memberObserved = false;
         for (HostPort seed : seeds) {
             try {
                 Optional<LeaderInfo> info = client.leader(seed);
                 if (info.isPresent()) {
-                    return info.get();
+                    return new SeedScan(info.get(), true);
                 }
+                memberObserved = true;
                 LOG.info("seed {} has no leader yet", seed);
             } catch (IOException e) {
                 LOG.info("seed {} did not answer: {}", seed, e.getMessage());
             }
         }
-        return null;
+        return new SeedScan(null, memberObserved);
     }
 
     private Decision join(LeaderInfo leader) throws MembershipException {

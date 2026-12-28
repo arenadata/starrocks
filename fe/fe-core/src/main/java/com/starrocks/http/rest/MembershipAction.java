@@ -40,9 +40,13 @@ import com.starrocks.server.RunMode;
 import com.starrocks.system.Frontend;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Membership API used by FEs and CNs that join the cluster without ALTER SYSTEM ADD.
@@ -54,6 +58,8 @@ import java.util.Locale;
  * </pre>
  */
 public final class MembershipAction {
+    private static final Logger LOG = LogManager.getLogger(MembershipAction.class);
+
     public static final String LEADER_PATH = MembershipApi.LEADER_PATH;
     public static final String JOIN_PATH = MembershipApi.JOIN_PATH;
 
@@ -137,6 +143,37 @@ public final class MembershipAction {
         }
     }
 
+    /**
+     * Why the leader must refuse to register this frontend, or empty when the join may proceed.
+     * Only a provider that keeps the desired set decides: a presence registry never contains the
+     * joining node, which is not ready yet, and gating on it would lock out every join after the
+     * first member became ready. The same node may be listed under an address alias; the exact
+     * record wins, the same order the reconciler resolves in.
+     */
+    static Optional<String> frontendJoinError(MembershipProvider provider, HostPort node, FrontendNodeType role)
+            throws MembershipException {
+        if (provider == null || !provider.gatesFrontendJoins()) {
+            return Optional.empty();
+        }
+        Optional<Set<FrontendSpec>> expected = provider.expectedFrontends();
+        if (expected.isEmpty()) {
+            return Optional.empty();
+        }
+        FrontendSpec desired = expected.get().stream()
+                .filter(spec -> spec.hostPort().equals(node))
+                .findFirst()
+                .orElseGet(() -> expected.get().stream()
+                        .filter(spec -> spec.hostPort().sameNode(node))
+                        .findFirst().orElse(null));
+        if (desired == null) {
+            return Optional.of("host " + node + " is not an expected frontend");
+        }
+        if (desired.role() != role) {
+            return Optional.of("frontend " + node + " is desired as " + desired.role());
+        }
+        return Optional.empty();
+    }
+
     public static class LeaderAction extends MembershipBaseAction {
         public LeaderAction(ActionController controller) {
             super(controller);
@@ -204,21 +241,29 @@ public final class MembershipAction {
             NodeMgr nodeMgr = globalStateMgr.getNodeMgr();
             String token = request.getRequest().headers().get(MembershipApi.TOKEN_HEADER);
             String type = Strings.nullToEmpty(body.type()).trim().toUpperCase(Locale.ROOT);
+            MembershipProvider provider = MembershipProviders.current().orElse(null);
             Authorization authorization = authorize(token, nodeMgr.getToken(),
-                    MembershipProviders.current().orElse(null), node, TYPE_FRONTEND.equals(type));
-            switch (authorization) {
-                case AUTHORIZED -> {
-                    // proceed to the registration below
-                }
+                    provider, node, TYPE_FRONTEND.equals(type));
+            // a switch expression, not a statement: a future Authorization constant fails to compile
+            // here instead of silently falling through into registration
+            boolean authorized = switch (authorization) {
+                case AUTHORIZED -> true;
                 case UNAVAILABLE -> {
+                    LOG.warn("membership join of {} cannot be verified right now", node);
                     sendError(request, response, HttpResponseStatus.SERVICE_UNAVAILABLE,
                             "cannot verify membership right now");
-                    return;
+                    yield false;
                 }
                 case UNAUTHORIZED -> {
+                    LOG.warn("membership join of {} is unauthorized: {}", node,
+                            Strings.isNullOrEmpty(token) ? "no token and no membership proof" : "token mismatch");
                     sendError(request, response, HttpResponseStatus.UNAUTHORIZED, Strings.isNullOrEmpty(token)
                             ? "no token and no membership proof for " + node : "token mismatch");
+                    yield false;
                 }
+            };
+            if (!authorized) {
+                return;
             }
 
             MembershipJoinService service = MembershipJoinService.forCurrentState();
@@ -230,6 +275,19 @@ public final class MembershipAction {
                             role = FrontendSpec.parseRole(body.role());
                         } catch (IllegalArgumentException e) {
                             sendError(request, response, HttpResponseStatus.BAD_REQUEST, e.getMessage());
+                            return;
+                        }
+                        try {
+                            Optional<String> error = frontendJoinError(provider, node, role);
+                            if (error.isPresent()) {
+                                LOG.warn("membership join of {} as frontend is forbidden: {}", node, error.get());
+                                sendError(request, response, HttpResponseStatus.FORBIDDEN, error.get());
+                                return;
+                            }
+                        } catch (MembershipException e) {
+                            LOG.warn("membership join of {} as frontend cannot verify the desired set", node, e);
+                            sendError(request, response, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                                    "cannot verify membership right now");
                             return;
                         }
                         FrontendJoinResult result = service.joinFrontend(node, role);

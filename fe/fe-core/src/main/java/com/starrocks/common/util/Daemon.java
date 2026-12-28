@@ -91,6 +91,10 @@ public class Daemon extends Thread {
 
     }
 
+    protected void waitForNextCycle(long intervalMs) throws InterruptedException {
+        Thread.sleep(intervalMs);
+    }
+
     @Override
     public void run() {
         while (!isStopped.get()) {
@@ -101,11 +105,10 @@ public class Daemon extends Thread {
             }
 
             try {
-                Thread.sleep(getInterval());
+                waitForNextCycle(getInterval());
             } catch (InterruptedException e) {
-                // an interrupt is a wake-up or stop signal, never a fault; e.g. the membership
-                // reconciler interrupts itself to run a round before the interval elapses. The
-                // cleared flag is intentional: the next sleep must block for the full interval.
+                // An interrupt is a wake-up or stop signal, never a fault. The cleared flag is intentional:
+                // the next wait must block for the full interval.
                 LOG.info("daemon thread interrupted. name: {}", getName());
             }
         }

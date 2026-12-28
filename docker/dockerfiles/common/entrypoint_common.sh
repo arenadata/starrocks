@@ -54,6 +54,53 @@ parse_confval_from_conf()
     echo "$confvalue"
 }
 
+# resolve_membership_gate <conf-file> <check-provider>
+# Decides whether the membership subsystem owns this node's lifecycle, so that the entrypoint skips
+# its legacy SQL registration paths (leader probing, ALTER SYSTEM ADD FOLLOWER/COMPUTE NODE) and the
+# JVM joins through the membership provider instead. Prints "true" or "false".
+# Resolution order:
+#   MEMBERSHIP_ENABLED=true|false  — explicit operator override, wins over the conf file;
+#   unset                          — autodetect: the conf file configures a membership provider
+#                                    (fe_membership_provider set and not "none").
+# When <check-provider> is "true" and MEMBERSHIP_ENABLED=true while the conf file does not configure
+# a provider, exits 1: a JVM without a provider would not join any cluster and a freshly started FE
+# would bootstrap a separate one. Set it to "false" for components whose conf file cannot carry the
+# key (cn.conf) — there the env variable is the only switch.
+resolve_membership_gate()
+{
+    local conffile=$1
+    local check_provider=$2
+    local enabled=${MEMBERSHIP_ENABLED:-}
+    local provider=
+    # normalize: first occurrence wins, inline comments cut, whitespace removed, case folded —
+    # the JVM side parses this key with trim().toLowerCase()
+    provider=`parse_confval_from_conf "$conffile" "fe_membership_provider" \
+        | head -n1 | sed 's|#.*||; s|[[:space:]]||g' | tr 'A-Z' 'a-z'`
+    case "x$enabled" in
+        x)
+            if [[ "x$provider" != "x" && "x$provider" != "xnone" ]] ; then
+                echo true
+            else
+                echo false
+            fi
+            ;;
+        xtrue)
+            if [[ "x$check_provider" == "xtrue" && ( "x$provider" == "x" || "x$provider" == "xnone" ) ]] ; then
+                log_stderr "MEMBERSHIP_ENABLED=true but fe_membership_provider is not configured in $conffile: the JVM would not join any cluster, refusing to start"
+                exit 1
+            fi
+            echo true
+            ;;
+        xfalse)
+            echo false
+            ;;
+        *)
+            log_stderr "MEMBERSHIP_ENABLED must be true, false or unset, got '$enabled'"
+            exit 1
+            ;;
+    esac
+}
+
 # collect_host_info
 # Sets MY_IP, MY_HOSTNAME and MY_SELF. POD_IP/POD_FQDN are used when provided by the orchestrator,
 # HOST_TYPE selects which of them the node registers itself with (FQDN, anything else means IP).

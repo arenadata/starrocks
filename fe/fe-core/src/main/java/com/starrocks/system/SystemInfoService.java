@@ -133,7 +133,7 @@ public class SystemInfoService implements GsonPostProcessable {
         nodeSelector = new NodeSelector(this);
     }
 
-    public void addComputeNodes(AddComputeNodeClause addComputeNodeClause)
+    public synchronized void addComputeNodes(AddComputeNodeClause addComputeNodeClause)
             throws DdlException {
         for (Pair<String, Integer> pair : addComputeNodeClause.getHostPortPairs()) {
             checkSameNodeExist(pair.first, pair.second);
@@ -160,14 +160,14 @@ public class SystemInfoService implements GsonPostProcessable {
     /**
      * For test.
      */
-    public void addComputeNode(ComputeNode computeNode) {
+    public synchronized void addComputeNode(ComputeNode computeNode) {
         idToComputeNodeRef.put(computeNode.getId(), computeNode);
     }
 
     /**
      * For TEST only!
      */
-    public void dropComputeNode(ComputeNode computeNode) {
+    public synchronized void dropComputeNode(ComputeNode computeNode) {
         idToComputeNodeRef.remove(computeNode.getId());
     }
 
@@ -215,7 +215,8 @@ public class SystemInfoService implements GsonPostProcessable {
     }
 
     // Final entry of adding compute node
-    public void addComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName) throws DdlException {
+    public synchronized void addComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName)
+            throws DdlException {
         ComputeNode newComputeNode = new ComputeNode(GlobalStateMgr.getCurrentState().getNextId(), host, heartbeatPort);
         setComputeNodeOwner(newComputeNode);
         addComputeNodeToWarehouse(newComputeNode, warehouse, cnGroupName);
@@ -455,11 +456,26 @@ public class SystemInfoService implements GsonPostProcessable {
         }
     }
 
-    public void dropComputeNodes(DropComputeNodeClause dropComputeNodeClause) throws DdlException {
+    public synchronized void dropComputeNodes(DropComputeNodeClause dropComputeNodeClause) throws DdlException {
         for (Pair<String, Integer> pair : dropComputeNodeClause.getHostPortPairs()) {
             dropComputeNode(pair.first, pair.second, dropComputeNodeClause.getWarehouse(),
                     dropComputeNodeClause.getCNGroupName());
         }
+    }
+
+    /**
+     * Drops a CN only if the expected dead registration is still present. The monitor serializes the check,
+     * StarMgr removal, local removal, and journaling with other CN membership mutations.
+     */
+    public synchronized boolean dropComputeNodeIfMatches(long expectedId, long expectedAliveGeneration,
+            String host, int heartbeatPort) throws DdlException {
+        ComputeNode current = getComputeNodeWithHeartbeatPort(host, heartbeatPort);
+        if (current == null || current.getId() != expectedId || current.isAlive()
+                || current.getAliveGeneration() != expectedAliveGeneration) {
+            return false;
+        }
+        dropComputeNode(host, heartbeatPort, "", "");
+        return true;
     }
 
     /*
@@ -468,7 +484,7 @@ public class SystemInfoService implements GsonPostProcessable {
      * otherwise they will be checked and an exception will be thrown if they are not matched.
      * If the warehouse is null or empty, the cnGroupName will be ignored.
      */
-    public void dropComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName)
+    public synchronized void dropComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName)
             throws DdlException {
         ComputeNode dropComputeNode = getComputeNodeWithHeartbeatPort(host, heartbeatPort);
         if (dropComputeNode == null) {
@@ -501,13 +517,7 @@ public class SystemInfoService implements GsonPostProcessable {
         // try to record the historical backend nodes
         tryUpdateHistoricalComputeNodes(dropComputeNode.getWarehouseId(), dropComputeNode.getWorkerGroupId());
 
-        // update idToComputeNode
-        idToComputeNodeRef.remove(dropComputeNode.getId());
-
-        // remove from BackendCoreStat
-        BackendResourceStat.getInstance().removeBe(dropComputeNode.getWarehouseId(), dropComputeNode.getId());
-
-        // remove worker
+        // Remove the external worker first. If StarMgr fails, keep the local registration available for retry.
         if (RunMode.isSharedDataMode()) {
             int starletPort = dropComputeNode.getStarletPort();
             // only need to remove worker after be reported its starletPort
@@ -516,6 +526,12 @@ public class SystemInfoService implements GsonPostProcessable {
                 GlobalStateMgr.getCurrentState().getStarOSAgent().removeWorker(workerAddr, dropComputeNode.getWorkerGroupId());
             }
         }
+
+        // update idToComputeNode
+        idToComputeNodeRef.remove(dropComputeNode.getId());
+
+        // remove from BackendCoreStat
+        BackendResourceStat.getInstance().removeBe(dropComputeNode.getWarehouseId(), dropComputeNode.getId());
 
         // log
         GlobalStateMgr.getCurrentState().getEditLog()
@@ -1170,7 +1186,7 @@ public class SystemInfoService implements GsonPostProcessable {
         }
     }
 
-    public void replayAddComputeNode(ComputeNode newComputeNode) {
+    public synchronized void replayAddComputeNode(ComputeNode newComputeNode) {
         // update idToComputeNode
         newComputeNode.setBackendState(BackendState.using);
 
@@ -1187,7 +1203,7 @@ public class SystemInfoService implements GsonPostProcessable {
         idToReportVersionRef = ImmutableMap.copyOf(copiedReportVersions);
     }
 
-    public void replayDropComputeNode(long computeNodeId) {
+    public synchronized void replayDropComputeNode(long computeNodeId) {
         LOG.debug("replayDropComputeNode: {}", computeNodeId);
 
         // update idToComputeNode

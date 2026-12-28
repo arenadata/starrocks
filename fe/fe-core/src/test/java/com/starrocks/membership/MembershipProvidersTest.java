@@ -80,6 +80,20 @@ public class MembershipProvidersTest {
     }
 
     @Test
+    public void testNegativeBootstrapWaitIsRejected() {
+        Config.fe_membership_provider = "embedded";
+        Config.auth_token = "secret";   // pass the token check, the wait validation fires first
+        Config.fe_membership_bootstrap_wait_seconds = -1;
+        try {
+            MembershipException e = Assertions.assertThrows(MembershipException.class,
+                    () -> MembershipProviders.init(null));
+            Assertions.assertTrue(e.getMessage().contains("fe_membership_bootstrap_wait_seconds"), e.getMessage());
+        } finally {
+            Config.fe_membership_bootstrap_wait_seconds = 30;
+        }
+    }
+
+    @Test
     public void testProviderRequiresAuthToken() {
         Config.fe_membership_provider = "embedded";
         Config.auth_token = "";

@@ -149,7 +149,19 @@ public class EmbeddedMembershipProvider implements MembershipProvider {
 
     @Override
     public Optional<Set<FrontendSpec>> expectedFrontends() {
-        return Optional.ofNullable(currentMembers()).map(MembersFile::getFrontends);
+        MembersFile members = currentMembers();
+        if (members == null || !members.hasFrontendsSection()) {
+            // no [frontends] section at all: the desired frontend set is unknown, not empty —
+            // a compute-only file must not fail-close every frontend join
+            return Optional.empty();
+        }
+        return Optional.of(members.getFrontends());
+    }
+
+    /** The members file is the desired set, so the leader enforces it on frontend joins. */
+    @Override
+    public boolean gatesFrontendJoins() {
+        return true;
     }
 
     @Override

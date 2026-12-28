@@ -151,6 +151,48 @@ public class EmbeddedMembershipProviderTest {
         Assertions.assertThrows(MembershipException.class, () -> provider.start(ctx("fe-1")));
     }
 
+    @Test
+    public void testUnparsableMembersFileRejectedAtStart() throws IOException {
+        Path file = tempDir.resolve("members");
+        write(file, "garbage");
+        Config.fe_membership_embedded_members_file = file.toString();
+        EmbeddedMembershipProvider provider = new EmbeddedMembershipProvider();
+        // the file is validated at start: a broken desired set must fail the FE, not silence the gate
+        Assertions.assertThrows(MembershipException.class, () -> provider.start(ctx("fe-1")));
+    }
+
+    @Test
+    public void testGatesFrontendJoins() {
+        Assertions.assertTrue(new EmbeddedMembershipProvider().gatesFrontendJoins());
+    }
+
+    @Test
+    public void testComputeOnlyMembersFileLeavesFrontendsUnknown() throws Exception {
+        Path file = tempDir.resolve("members");
+        write(file, "generation=1", "[compute_nodes]", "cn-1:9050");
+        Config.fe_membership_embedded_members_file = file.toString();
+        EmbeddedMembershipProvider provider = new EmbeddedMembershipProvider();
+        provider.start(ctx("fe-1"));
+
+        // no [frontends] section at all: the desired frontend set is unknown, not empty —
+        // a compute-only file (the auto_add_cn shape) must not fail-close every FE join
+        Assertions.assertEquals(Optional.empty(), provider.expectedFrontends());
+        Assertions.assertEquals(Set.of(new ComputeNodeSpec(new HostPort("cn-1", 9050))),
+                provider.expectedComputeNodes().orElseThrow());
+    }
+
+    @Test
+    public void testEmptyFrontendsSectionIsAnEmptyDesiredSet() throws Exception {
+        Path file = tempDir.resolve("members");
+        write(file, "generation=1", "[frontends]", "[compute_nodes]", "cn-1:9050");
+        Config.fe_membership_embedded_members_file = file.toString();
+        EmbeddedMembershipProvider provider = new EmbeddedMembershipProvider();
+        provider.start(ctx("fe-1"));
+
+        // the section exists and is empty: the operator declared no frontends — fail-closed
+        Assertions.assertEquals(Optional.of(Set.of()), provider.expectedFrontends());
+    }
+
     private static void write(Path file, String... lines) throws IOException {
         Files.write(file, List.of(lines), StandardCharsets.UTF_8);
     }

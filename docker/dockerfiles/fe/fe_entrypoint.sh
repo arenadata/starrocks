@@ -219,8 +219,14 @@ start_fe_with_meta()
     exec $STARROCKS_HOME/bin/start_fe.sh $opts
 }
 
+# membership mode: when enabled, the entrypoint skips its legacy SQL paths (leader probing,
+# ALTER SYSTEM ADD FOLLOWER) and lets the JVM join through the membership provider. Autodetected
+# from fe.conf; MEMBERSHIP_ENABLED=true|false overrides. The service name argument is only needed
+# by the legacy path.
+MEMBERSHIP_ENABLED=`resolve_membership_gate "$FE_CONFFILE" "true"` || exit $?
+
 svc_name=$1
-if [[ "x$svc_name" == "x" ]] ; then
+if [[ "x$svc_name" == "x" && "x$MEMBERSHIP_ENABLED" != "xtrue" ]] ; then
     echo "Need a required parameter!"
     echo "  Example: $0 <fe_service_name>"
     exit 1
@@ -234,6 +240,9 @@ fi
 
 if [[ -f "$META_DIR/image/ROLE" ]];then
     log_stderr "start fe with exist meta."
+    start_fe_with_meta
+elif [[ "x$MEMBERSHIP_ENABLED" == "xtrue" ]] ; then
+    log_stderr "membership mode enabled (provider=`parse_confval_from_fe_conf fe_membership_provider | head -n1`), skip leader probing and ALTER SYSTEM ADD FOLLOWER; the JVM joins through the membership provider"
     start_fe_with_meta
 else
     log_stderr "first start fe with meta not exist."
