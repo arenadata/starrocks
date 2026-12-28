@@ -14,6 +14,7 @@
 
 package com.starrocks.http;
 
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.http.rest.MetricsAction;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.DefaultHttpRequest;
@@ -30,8 +31,13 @@ public class MetricsActionTest {
             super(controller);
         }
 
-        public MetricsAction.RequestParams  callParseRequestParams(BaseRequest request) {
-            return this.parseRequestParams(request);
+        public MetricsAction.RequestParams callParseRequestParams(BaseRequest request) {
+            try {
+                return this.parseRequestParams(request, new BaseResponse());
+            } catch (KerberosHttpAuthenticator.ContinueNegotiate e) {
+                // a password request never continues a kerberos handshake
+                throw new IllegalStateException(e);
+            }
         }
     }
 

@@ -32,6 +32,7 @@
 package com.starrocks.http;
 
 import com.google.gson.JsonObject;
+import com.starrocks.authentication.KerberosHttpAuthenticator;
 import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.scheduler.Coordinator;
@@ -154,6 +155,11 @@ public class HttpResultSender {
         HttpResponse responseObj = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
         responseObj.headers().set(HttpHeaderNames.CONTENT_TYPE.toString(), "application/x-ndjson; charset=utf-8");
         responseObj.headers().set(HEADER_QUERY_ID, context.getQueryId());
+        byte[] negotiateReply = context.getNegotiateReply();
+        if (negotiateReply != null && negotiateReply.length > 0) {
+            responseObj.headers().set(HttpHeaderNames.WWW_AUTHENTICATE.toString(),
+                    KerberosHttpAuthenticator.negotiateHeader(negotiateReply));
+        }
         HttpUtil.setTransferEncodingChunked(responseObj, true);
 
         nettyChannel.write(responseObj);

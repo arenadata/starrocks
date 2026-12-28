@@ -236,4 +236,14 @@ public class AuthenticationHandler {
 
         return groups;
     }
+
+    /**
+     * Gives the context the groups of the user from the default group provider and the roles bound
+     * to them, as the mysql login does.
+     */
+    public static void setGroupsAndRoles(ConnectContext context, UserIdentity user) {
+        Set<String> groups = getGroups(user, user.getUser(), List.of(Config.group_provider));
+        context.setGroups(groups);
+        context.setCurrentRoleIds(user, groups);
+    }
 }

@@ -80,6 +80,12 @@ public class LoadAction extends RestBaseAction {
         super(controller);
     }
 
+    // the load is redirected to a backend, which only authenticates with Basic
+    @Override
+    public boolean supportNegotiate() {
+        return false;
+    }
+
     public static void registerAction(ActionController controller) throws IllegalArgException {
         controller.registerHandler(HttpMethod.PUT,
                 "/api/{" + DB_KEY + "}/{" + TABLE_KEY + "}/_stream_load",

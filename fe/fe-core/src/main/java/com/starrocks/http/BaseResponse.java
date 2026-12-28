@@ -76,6 +76,15 @@ public class BaseResponse {
         addHeader(name, value);
     }
 
+    // The same for a header with several fields, sent in the given order.
+    public void updateHeaders(String name, List<String> values) {
+        if (customHeaders == null) {
+            customHeaders = Maps.newHashMap();
+        }
+        customHeaders.remove(name);
+        values.forEach(value -> addHeader(name, value));
+    }
+
     // Add a custom header.
     private void addHeader(String name, String value) {
         if (customHeaders == null) {
