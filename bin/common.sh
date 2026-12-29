@@ -88,7 +88,10 @@ export_shared_envvars() {
 
     # https://github.com/aws/aws-cli/issues/5623
     # https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html
-    export AWS_EC2_METADATA_DISABLED=${AWS_EC2_METADATA_DISABLED:-false}
+    # The default is "true": outside AWS the EC2 metadata service does not answer, and the
+    # AWS SDK of Starlet blocks the first S3 access of a CN for about 180 seconds waiting
+    # for it. Set "false" to use an EC2 instance profile.
+    export AWS_EC2_METADATA_DISABLED=${AWS_EC2_METADATA_DISABLED:-true}
     # ===================================================================================
 }
 
